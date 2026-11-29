@@ -32,6 +32,8 @@ export const GH_PROCESS_CONCURRENCY = { key: "gh", limit: 4 } as const;
 
 const TOKEN_TTL = Duration.minutes(5);
 const MISSING_TTL = Duration.seconds(10);
+// aiva P34: each try to run a gh that isn't installed forks the whole server; installing it takes longer than this.
+const MISSING_CLI_TTL = Duration.minutes(5);
 
 export const GitHubCredentialSource = Schema.Literals(["settings", "app", "env", "gh"]);
 export type GitHubCredentialSource = typeof GitHubCredentialSource.Type;
@@ -242,7 +244,11 @@ export const make = Effect.gen(function* () {
               Option.exists((error) => error._tag === "GitHubCliFailedError"),
             )
           ? Duration.zero
-          : MISSING_TTL,
+          : Exit.findErrorOption(exit).pipe(
+                Option.exists((error) => error._tag === "GitHubCliMissingError"),
+              )
+            ? MISSING_CLI_TTL
+            : MISSING_TTL,
   });
 
   const saved = Effect.fn("GitHubCredentials.saved")(function* (rawHost: string) {

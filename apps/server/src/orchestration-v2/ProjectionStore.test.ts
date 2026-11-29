@@ -299,6 +299,12 @@ it.effect("reads a fork whose source thread is gone as its own rows (Aiva P35, A
       before.visibleTurnItems.filter((row) => row.visibility === "inherited").length,
       0,
     );
+    // aiva P34: the fork's prompts are its source's, which the latest-user-message lookup
+    // doesn't read, so it says it can't tell rather than that there is none.
+    assert.deepEqual(yield* store.getLatestUserTurnItemId(forkId), {
+      turnItemId: null,
+      complete: false,
+    });
     // The source purged (P12 removes every row naming it): before P35 every read of the fork failed as a missing
     // thread, so t3 answered 404 for it and the apps could no longer show it.
     yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${parentId}`;
@@ -744,6 +750,16 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
       statusOnly.runs.map((run) => run.id),
       ["run:idle-compaction:rolled-back"],
     );
+    // aiva P34: the thread's latest runs and any status match, without reading the rest.
+    const latest = yield* store.getThreadRecords(threadId, ["runs"], {
+      latestRunCount: 2,
+      runStatuses: ["rolled_back"],
+    });
+    assert.deepEqual(
+      latest.runs.map((run) => run.id),
+      ["run:idle-compaction:rolled-back", "run:idle-compaction:4", "run:idle-compaction:5"],
+    );
+    assert.strictEqual(yield* store.getRunCount(threadId), 5);
     const runQuery = statements.find((statement) =>
       statement.includes("FROM orchestration_v2_projection_runs"),
     );
@@ -4210,6 +4226,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           "DELETE FROM orchestration_v2_projection_turn_items WHERE ordinal BETWEEN 2 AND 400",
         );
         assert.isAtMost(fullSteps, rowReadSteps() * 1.1);
+        // aiva P34: nor the runs below it. A page reads only the runs that can hide its rows.
+        copy.exec("DELETE FROM orchestration_v2_projection_runs WHERE ordinal BETWEEN 2 AND 400");
+        assert.isAtMost(fullSteps, rowReadSteps() * 1.1);
       }
       // Rows that a rolled-back run hides below the page still shift every position above them.
       const setOldRunStatus = (status: "rolled_back" | "completed") => sql`
@@ -4231,6 +4250,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         [990, 912],
       );
       yield* setOldRunStatus("completed");
+      // aiva P34: the newest user message the timeline shows, however far back.
+      assert.deepEqual(yield* projectionStore.getLatestUserTurnItemId(threadId), {
+        turnItemId: "turn-item:bounded-sql-history:1000",
+        complete: true,
+      });
+      const setNewestRunStatus = (status: "rolled_back" | "completed") => sql`
+        UPDATE orchestration_v2_projection_runs
+        SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
+        WHERE run_id = 'run:bounded-sql-history:1000'`;
+      yield* setNewestRunStatus("rolled_back");
+      assert.deepEqual(yield* projectionStore.getLatestUserTurnItemId(threadId), {
+        turnItemId: "turn-item:bounded-sql-history:1",
+        complete: true,
+      });
+      yield* setNewestRunStatus("completed");
 
       const retainedRequestPlan = yield* sql<{ readonly detail: string }>`
         EXPLAIN QUERY PLAN
@@ -5655,6 +5689,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         wholeThreadReads(timeline.statements),
         1,
         `getTimelinePage read the whole thread on each of ${timelinePages} pages`,
+      );
+      // aiva P34: pages read only the runs and attempts that can hide rows, as columns.
+      assert.deepEqual(
+        timeline.statements.filter((statement) =>
+          /SELECT payload_json\s+FROM orchestration_v2_projection_(runs|run_attempts)\s+WHERE thread_id = \?\s+ORDER BY/.test(
+            statement,
+          ),
+        ),
+        [],
       );
 
       // A write to the thread a fork inherits from must reach the fork's next page.

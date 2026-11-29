@@ -525,6 +525,13 @@ it.effect("shell groups read distinct threads once and keep each event's own seq
                 ? null
                 : shell(threadId, threadId === "thread:archived" ? now : null);
             }),
+          getThreadShellAfterEvent: (threadId: string) =>
+            Effect.sync(() => {
+              shellReads.push([`scalar:${threadId}`]);
+              return threadId === "thread:missing"
+                ? null
+                : shell(threadId, threadId === "thread:archived" ? now : null);
+            }),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
         Effect.provideService(ProjectStore.ProjectStoreV2, {
           listShells: () => Effect.succeed([]),

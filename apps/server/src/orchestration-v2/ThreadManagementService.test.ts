@@ -299,6 +299,37 @@ it.effect.each([
   }).pipe(Effect.provide(layerTest));
 });
 
+// aiva P34: shell streams share one read of a thread's shell per event.
+it.effect("reads a thread's shell once per event for every shell stream", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:thread-management:shell-after-event");
+    const reads: Array<string> = [];
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadShell: (id) =>
+            Effect.sync(() => {
+              reads.push(id);
+              return null;
+            }),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    yield* Effect.forEach(
+      [7, 7, 7, 8],
+      (sequence) => service.getThreadShellAfterEvent(threadId, sequence),
+      { concurrency: "unbounded" },
+    );
+    expect(reads).toEqual([threadId, threadId]);
+  }),
+);
+
 it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-restart");
