@@ -326,16 +326,27 @@ it.effect("prunes after two hours with aiva.json", () =>
     yield* Effect.sync(useAivaJson);
     const sink = yield* EventSink.EventSinkV2;
     const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
-    const now = yield* DateTime.now;
     const threadId = ThreadId.make("thread:prune-aiva");
+    const write = (revisions: ReadonlyArray<number>) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        for (const revision of revisions) {
+          yield* sink.write({ events: [itemEvent(threadId, now, itemSpecs[0], revision)] });
+        }
+      });
+    const now = yield* DateTime.now;
     yield* sink.write({ events: [threadCreated(makeThread(threadId, now), now)] });
-    for (const revision of [0, 1, 2]) {
-      yield* sink.write({ events: [itemEvent(threadId, now, itemSpecs[0], revision)] });
-    }
+    yield* write([0, 1]);
     assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
-    yield* TestClock.adjust("119 minutes");
+    yield* TestClock.adjust("1 hour");
+    yield* write([2, 3, 4]);
+    yield* TestClock.adjust("59 minutes");
     assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
     yield* TestClock.adjust("1 minute");
+    // The first hour's revisions are two hours old; the second hour's stay.
+    assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 2);
+    yield* TestClock.adjust("1 hour");
+    // Two hours after the second batch, not four: its revisions go but the stream head stays.
     assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 2);
   }).pipe(Effect.provide(layerTest)),
 );

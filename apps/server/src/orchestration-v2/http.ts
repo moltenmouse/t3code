@@ -262,6 +262,29 @@ export const layer = HttpApiBuilder.group(
         }),
       )
       .handle(
+        "threadLatestUserMessage",
+        Effect.fn("environment.orchestration.threadLatestUserMessage")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const turnItemId = yield* threadManagement
+            .getLatestUserTurnItemId(args.params.threadId)
+            .pipe(
+              traceLocalHandlerWork,
+              Effect.catch(
+                Effect.fnUntraced(function* (cause) {
+                  if (isThreadNotFound(cause))
+                    return yield* failEnvironmentNotFound("thread_not_found");
+                  return yield* failEnvironmentInternal(
+                    "orchestration_thread_snapshot_failed",
+                    cause,
+                  );
+                }),
+              ),
+            );
+          return { turnItemId };
+        }),
+      )
+      .handle(
         "threadHistoryPage",
         Effect.fn("environment.orchestration.threadHistoryPage")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);

@@ -51,6 +51,7 @@ import {
   AuthSessionId,
   ThreadId,
   TrimmedNonEmptyString,
+  TurnItemId,
 } from "./baseSchemas.ts";
 import {
   CloudSpeechApiKey,
@@ -412,6 +413,13 @@ const EnvironmentOrchestrationSnapshotErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentInternalError,
 ] as const;
+/** aiva P34: the newest user message a thread's own timeline shows, for a client to read by id. */
+export const OrchestrationV2ThreadLatestUserMessage = Schema.Struct({
+  turnItemId: Schema.NullOr(TurnItemId),
+});
+export type OrchestrationV2ThreadLatestUserMessage =
+  typeof OrchestrationV2ThreadLatestUserMessage.Type;
+
 const EnvironmentOrchestrationThreadSnapshotErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentResourceNotFoundError,
@@ -792,6 +800,18 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
       success: OrchestrationV2ThreadBoundedSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get(
+      "threadLatestUserMessage",
+      "/api/orchestration/threads/:threadId/latest-user-message",
+      {
+        headers: OrchestrationProtocolHeaders,
+        params: EnvironmentOrchestrationThreadSnapshotParams,
+        success: OrchestrationV2ThreadLatestUserMessage,
+        error: EnvironmentOrchestrationThreadSnapshotErrors,
+      },
+    ).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
     HttpApiEndpoint.get("threadHistoryPage", "/api/orchestration/threads/:threadId/history", {

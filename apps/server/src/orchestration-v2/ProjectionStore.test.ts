@@ -4244,6 +4244,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         [990, 912],
       );
       yield* setOldRunStatus("completed");
+      // aiva P34: the newest user message the timeline shows, however far back.
+      assert.equal(
+        yield* projectionStore.getLatestUserTurnItemId(threadId),
+        "turn-item:bounded-sql-history:1000",
+      );
+      const setNewestRunStatus = (status: "rolled_back" | "completed") => sql`
+        UPDATE orchestration_v2_projection_runs
+        SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
+        WHERE run_id = 'run:bounded-sql-history:1000'`;
+      yield* setNewestRunStatus("rolled_back");
+      assert.equal(
+        yield* projectionStore.getLatestUserTurnItemId(threadId),
+        "turn-item:bounded-sql-history:1",
+      );
+      yield* setNewestRunStatus("completed");
 
       const retainedRequestPlan = yield* sql<{ readonly detail: string }>`
         EXPLAIN QUERY PLAN

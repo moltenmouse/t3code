@@ -402,6 +402,7 @@ export interface ThreadManagementServiceShape {
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
   readonly getRunCount: Orchestrator.OrchestratorV2["Service"]["getRunCount"];
+  readonly getLatestUserTurnItemId: Orchestrator.OrchestratorV2["Service"]["getLatestUserTurnItemId"];
   readonly getMessagesById: Orchestrator.OrchestratorV2["Service"]["getMessagesById"];
   readonly getTurnItem: (input: {
     readonly threadId: ThreadId;
@@ -1717,6 +1718,13 @@ const make = Effect.gen(function* () {
     getRunCount: Effect.fn("ThreadManagementService.getRunCount")(function (threadId) {
       return orchestrator.getRunCount(threadId);
     }),
+    getLatestUserTurnItemId: Effect.fn("ThreadManagementService.getLatestUserTurnItemId")(
+      function (threadId) {
+        return ensureProjectionTranscript(threadId).pipe(
+          Effect.andThen(orchestrator.getLatestUserTurnItemId(threadId)),
+        );
+      },
+    ),
     getMessagesById: Effect.fn("ThreadManagementService.getMessagesById")(
       function (threadId, messageIds) {
         return ensureProjectionTranscript(threadId).pipe(

@@ -518,6 +518,10 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<ProjectionTimelinePage, ProjectionStoreV2Error>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** aiva P34: the newest user message the thread's own timeline shows, however far back. */
+  readonly getLatestUserTurnItemId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<TurnItemId | null, ProjectionStoreV2Error>;
   /** Bytes of tool output a transcript export is sure to hold, or 0 when it can fit in `limit`. */
   readonly getTranscriptByteFloor: (
     threadId: ThreadId,
@@ -6671,31 +6675,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
      * the full index instead: the thread shows fork ancestry, so its rows come from other threads,
      * or a full index of this snapshot is cached already.
      */
-    const openLocalTimeline = Effect.fn("ProjectionStore.openLocalTimeline")(function* (
+    /** aiva P34: what can hide a thread's own rows, read as columns, never every run. */
+    const localTurnItemVisibility = Effect.fn("ProjectionStore.localTurnItemVisibility")(function* (
       threadId: ThreadId,
-      includePersistentOutput = false,
     ) {
-      // A read that only the full index can answer left it cached, and it answers faster than
-      // a window. The key is the one `readSnapshotTimelineIndex` uses.
-      const cached = timelineIndexes.get(
-        `${includePersistentOutput ? "work" : "plain"}:${threadId}`,
-      );
-      if (
-        cached !== undefined &&
-        (yield* latestThreadEventSequence(threadId, cached.index.threadIds)) === cached.sequence
-      )
-        return null;
-      // Checked in SQL, so a fork loads no runs and no thread here before the full index does.
-      const ownRowsOnly = yield* sql`
-        SELECT 1 FROM orchestration_v2_projection_threads
-        WHERE thread_id = ${threadId}
-          AND NOT (json_extract(payload_json, '$.forkedFrom.type') IS 'run'
-            AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1)`;
-      if (ownRowsOnly.length === 0) return null;
-      const records = yield* getThreadRecords(threadId, []);
-      if (inheritedRunFork(records.thread) !== null) return null;
-      // aiva P34: only these runs and attempts can hide rows, so read just them, as columns.
-      // Decoding every run and attempt made each page cost the thread's whole history.
       const hidingRuns = (yield* sql<{ run_id: string; status: OrchestrationV2Run["status"] }>`
         SELECT run_id, status FROM orchestration_v2_projection_runs
         WHERE thread_id = ${threadId} AND status IN ('rolled_back', 'queued', 'cancelled')`).map(
@@ -6723,6 +6706,65 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           nodeId: null,
         })),
       });
+      return { hidingRuns, superseded, stopRequests, isVisible };
+    });
+
+    const getLatestUserTurnItemId: ProjectionStoreV2Shape["getLatestUserTurnItemId"] = Effect.fn(
+      "ProjectionStore.getLatestUserTurnItemId",
+    )(
+      function* (threadId) {
+        const { isVisible } = yield* localTurnItemVisibility(threadId);
+        const rows = yield* sql<{
+          turn_item_id: string;
+          run_id: string | null;
+          node_id: string | null;
+          input_intent: NonNullable<TimelineIndexItem["inputIntent"]> | null;
+        }>`
+          SELECT turn_item_id, run_id, node_id,
+            json_extract(payload_json, '$.inputIntent') AS input_intent
+          FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_user_message_idx
+          WHERE thread_id = ${threadId} AND type = 'user_message'
+          ORDER BY ordinal DESC, turn_item_id DESC
+          LIMIT 50`;
+        const found = rows.find((row) =>
+          isVisible({
+            type: "user_message",
+            runId: row.run_id === null ? null : RunId.make(row.run_id),
+            nodeId: row.node_id === null ? null : NodeId.make(row.node_id),
+            ...(row.input_intent === null ? {} : { inputIntent: row.input_intent }),
+          }),
+        );
+        return found === undefined ? null : TurnItemId.make(found.turn_item_id);
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
+    const openLocalTimeline = Effect.fn("ProjectionStore.openLocalTimeline")(function* (
+      threadId: ThreadId,
+      includePersistentOutput = false,
+    ) {
+      // A read that only the full index can answer left it cached, and it answers faster than
+      // a window. The key is the one `readSnapshotTimelineIndex` uses.
+      const cached = timelineIndexes.get(
+        `${includePersistentOutput ? "work" : "plain"}:${threadId}`,
+      );
+      if (
+        cached !== undefined &&
+        (yield* latestThreadEventSequence(threadId, cached.index.threadIds)) === cached.sequence
+      )
+        return null;
+      // Checked in SQL, so a fork loads no runs and no thread here before the full index does.
+      const ownRowsOnly = yield* sql`
+        SELECT 1 FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${threadId}
+          AND NOT (json_extract(payload_json, '$.forkedFrom.type') IS 'run'
+            AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1)`;
+      if (ownRowsOnly.length === 0) return null;
+      const records = yield* getThreadRecords(threadId, []);
+      if (inheritedRunFork(records.thread) !== null) return null;
+      const { hidingRuns, superseded, stopRequests, isVisible } =
+        yield* localTurnItemVisibility(threadId);
       // Only these runs can hide rows: every row of a rolled-back run, the queued turn of a
       // queued or cancelled run, and the stop result of a replaced attempt. So the hidden rows
       // are found without reading the thread.
@@ -9163,6 +9205,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
+      getLatestUserTurnItemId: readOnReader(getLatestUserTurnItemId),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),

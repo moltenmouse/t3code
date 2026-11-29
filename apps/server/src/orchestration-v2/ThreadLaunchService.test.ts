@@ -1712,6 +1712,31 @@ it.effect("replays a server-allocated launch", () =>
   }),
 );
 
+// aiva P34: with aiva.json the event log keeps two hours, so a late retry finds no run.created.
+it.effect("replays a launch whose events were pruned", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness();
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const sql = yield* SqlClient.SqlClient;
+      const input = launchInput({
+        command: "command:launch:pruned-retry",
+        thread: "thread:launch:pruned-retry",
+        message: "Only once",
+      });
+      const first = yield* launches.launch(input);
+      yield* sql`DELETE FROM orchestration_events WHERE event_type = 'run.created'`;
+      const retry = yield* launches.launch(input);
+      assert.isTrue(retry.resumed);
+      assert.equal(retry.threadId, first.threadId);
+      assert.deepEqual(
+        retry.projection.runs.map((run) => run.id),
+        first.projection.runs.map((run) => run.id),
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 it.effect("replays an accepted launch after the project disables the instance", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
