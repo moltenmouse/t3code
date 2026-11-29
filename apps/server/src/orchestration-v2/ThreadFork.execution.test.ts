@@ -1670,7 +1670,7 @@ const purgedSourceLayer = Layer.mergeAll(
   ),
 );
 
-it.effect("a fork whose source thread was purged takes its first message (Aiva P34, AIV-663)", () =>
+it.effect("a fork whose source thread was purged takes its first message (Aiva P35, AIV-663)", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const eventSink = yield* EventSink.EventSinkV2;
@@ -1731,8 +1731,8 @@ it.effect("a fork whose source thread was purged takes its first message (Aiva P
       createdBy: "user",
       creationSource: "web",
     });
-    // The source deleted and purged before it ran (P12 removes every row naming it; P34 keeps a source with a live
-    // fork, but one purged before P34 is gone for good): the fork's transfer still names it.
+    // The source deleted and purged before it ran (P12 removes every row naming it; P35 keeps a source with a live
+    // fork, but one purged before P35 is gone for good): the fork's transfer still names it.
     yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${sourceThreadId}`;
     yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE thread_id = ${sourceThreadId}`;
 

@@ -330,11 +330,11 @@ interface DeletedThread {
   readonly deleted_at: string;
   readonly worktree_path: string | null;
   readonly workspace_root: string | null;
-  /** P34: 1 when a thread not deleted descends from it by forks, however many deleted forks lie between. */
+  /** P35: 1 when a thread not deleted descends from it by forks, however many deleted forks lie between. */
   readonly live_descendants: number;
 }
 
-/** The deleted threads, each with whether a live thread still reads through it (P34: every fork source up a chain). */
+/** The deleted threads, each with whether a live thread still reads through it (P35: every fork source up a chain). */
 export const deletedThreads = Effect.fn("AivaPurge.deletedThreads")(function* () {
   const sql = yield* SqlClient.SqlClient;
   return yield* sql<DeletedThread>`
@@ -428,7 +428,7 @@ export function purgeAckPath(dir: string, threadId: string): string {
 
 /**
  * Whether a deleted thread may be purged: the sidecar acknowledged it, or never did for a day. Never while a live
- * thread descends from it by forks (P34): a fork reads its history and first turn through its sources.
+ * thread descends from it by forks (P35): a fork reads its history and first turn through its sources.
  */
 export function purgeDue(input: {
   readonly acknowledged: boolean;

@@ -396,7 +396,7 @@ describe("a deleted thread waits for the sidecar", () => {
     expect(purgeDue({ acknowledged: false, deletedAtMs: 0, nowMs: day })).toBe(true);
   });
 
-  it("but never while a thread forked from it is still in use (P34, AIV-663)", () => {
+  it("but never while a thread forked from it is still in use (P35, AIV-663)", () => {
     const day = 24 * 60 * 60 * 1000;
     expect(
       purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 2 * day, liveDescendants: 1 }),
@@ -409,7 +409,7 @@ describe("a deleted thread waits for the sidecar", () => {
     );
   });
 
-  it.effect("keeps every fork source up a chain a live thread still reads through (P34)", () =>
+  it.effect("keeps every fork source up a chain a live thread still reads through (P35)", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const now = "2026-11-29T10:00:00.000Z";

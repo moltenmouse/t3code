@@ -8061,7 +8061,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
     const declaredForkTransfer = pendingForkTransferForThread(projection);
-    // Aiva P34 (AIV-663): a fork whose source thread was purged (before P34 kept it) has nothing to inherit from.
+    // Aiva P35 (AIV-663): a fork whose source thread was purged (before P35 kept it) has nothing to inherit from.
     // Its transfer fails and the message starts the fork afresh, rather than every message being refused.
     const forkSourceGone =
       declaredForkTransfer !== undefined &&

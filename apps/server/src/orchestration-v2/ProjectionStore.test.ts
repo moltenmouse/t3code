@@ -276,7 +276,7 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   return threadId;
 });
 
-it.effect("reads a fork whose source thread is gone as its own rows (Aiva P34, AIV-663)", () =>
+it.effect("reads a fork whose source thread is gone as its own rows (Aiva P35, AIV-663)", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const sql = yield* SqlClient.SqlClient;
@@ -299,7 +299,7 @@ it.effect("reads a fork whose source thread is gone as its own rows (Aiva P34, A
       before.visibleTurnItems.filter((row) => row.visibility === "inherited").length,
       0,
     );
-    // The source purged (P12 removes every row naming it): before P34 every read of the fork failed as a missing
+    // The source purged (P12 removes every row naming it): before P35 every read of the fork failed as a missing
     // thread, so t3 answered 404 for it and the apps could no longer show it.
     yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${parentId}`;
     const after = yield* store.getThreadProjection(forkId);
