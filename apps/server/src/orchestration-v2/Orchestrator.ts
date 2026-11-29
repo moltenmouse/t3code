@@ -8060,7 +8060,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       return;
     }
-    const pendingForkTransfer = pendingForkTransferForThread(projection);
+    const declaredForkTransfer = pendingForkTransferForThread(projection);
+    // Aiva P34 (AIV-663): a fork whose source thread was purged (before P34 kept it) has nothing to inherit from.
+    // Its transfer fails and the message starts the fork afresh, rather than every message being refused.
+    const forkSourceGone =
+      declaredForkTransfer !== undefined &&
+      (yield* findThread(declaredForkTransfer.sourceThreadId)) === null;
+    const pendingForkTransfer = forkSourceGone ? undefined : declaredForkTransfer;
     const pendingMergeBackSourceThreadIds = new Set(
       pendingMergeBackTransfers.map((transfer) => transfer.sourceThreadId),
     );
@@ -8076,6 +8082,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
     );
     const now = yield* DateTime.now;
+    if (forkSourceGone && declaredForkTransfer !== undefined) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "context-transfer.updated",
+        threadId: command.threadId,
+        providerInstanceId: modelSelection.instanceId,
+        occurredAt: now,
+        payload: {
+          ...declaredForkTransfer,
+          status: "failed",
+          resolution: null,
+          error: `The thread this was forked from (${declaredForkTransfer.sourceThreadId}) no longer exists, so it starts without that conversation.`,
+          updatedAt: now,
+        },
+      });
+    }
     if (
       !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
       projection.thread.providerInstanceId !== modelSelection.instanceId

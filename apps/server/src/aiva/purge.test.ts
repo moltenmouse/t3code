@@ -15,6 +15,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   agentHomes,
   deleteThreadRows,
+  deletedThreads,
   markPurged,
   purgeAckDir,
   purgeAckPath,
@@ -397,14 +398,38 @@ describe("a deleted thread waits for the sidecar", () => {
 
   it("but never while a thread forked from it is still in use (P34, AIV-663)", () => {
     const day = 24 * 60 * 60 * 1000;
-    expect(purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 2 * day, liveForks: 1 })).toBe(
-      false,
+    expect(
+      purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 2 * day, liveDescendants: 1 }),
+    ).toBe(false);
+    expect(
+      purgeDue({ acknowledged: false, deletedAtMs: 0, nowMs: 30 * day, liveDescendants: 1 }),
+    ).toBe(false);
+    expect(purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 1, liveDescendants: 0 })).toBe(
+      true,
     );
-    expect(purgeDue({ acknowledged: false, deletedAtMs: 0, nowMs: 30 * day, liveForks: 2 })).toBe(
-      false,
-    );
-    expect(purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 1, liveForks: 0 })).toBe(true);
   });
+
+  it.effect("keeps every fork source up a chain a live thread still reads through (P34)", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const now = "2026-11-29T10:00:00.000Z";
+      const thread = (id: string, deleted: boolean, forkedFrom: string | null) =>
+        sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, deleted_at, payload_json)
+          VALUES (${id}, 'p', ${id}, 'codex', 'full-access', 'default', ${now}, ${now}, ${deleted ? now : null},
+            ${JSON.stringify({ title: id, forkedFrom: forkedFrom === null ? null : { type: "run", threadId: forkedFrom, runId: `run:${forkedFrom}` } })})`;
+      // A forked into B, B into C; A and B deleted, C in use: C reads A's messages through B.
+      yield* thread("a", true, null);
+      yield* thread("b", true, "a");
+      yield* thread("c", false, "b");
+      // D forked into E, both deleted: nothing reads through either.
+      yield* thread("d", true, null);
+      yield* thread("e", true, "d");
+      const kept = Object.fromEntries(
+        (yield* deletedThreads()).map((t) => [t.thread_id, Number(t.live_descendants)]),
+      );
+      expect(kept).toEqual({ a: 1, b: 1, d: 0, e: 0 });
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
 
   it("whose acknowledgement is beside aiva.json, named by the thread id's hash", () => {
     const dir = purgeAckDir("/t3/aiva.json");

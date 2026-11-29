@@ -20,12 +20,15 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1647,4 +1650,113 @@ it.effect("a native fork that fails before its last attempt still forks natively
     assert.equal(projection.contextTransfers[0]?.status, "consumed");
     assert.equal(projection.contextTransfers[0]?.resolution?.strategy, "native_fork");
   }),
+);
+
+const purgedSourceDatabase = SqlitePersistence.layerMemory;
+const purgedSourceLayer = Layer.mergeAll(
+  purgedSourceDatabase,
+  ProviderReplayHarness.layerWithRegistry(
+    { name: "fork-source-purged" },
+    ProviderAdapterRegistry.layerFromAdapters([
+      {
+        instanceId: forkCases[0]!.instanceId,
+        driver: forkCases[0]!.driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("Execution is paused after dispatch"),
+      } as ProviderAdapter.ProviderAdapterV2["Service"],
+    ]),
+    { databaseLayer: purgedSourceDatabase, runEffectWorker: false },
+  ),
+);
+
+it.effect("a fork whose source thread was purged takes its first message (Aiva P34, AIV-663)", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const { instanceId, modelSelection } = forkCases[0]!;
+    const sourceThreadId = ThreadId.make("p34-purged-source");
+    const targetThreadId = ThreadId.make("aiva-new:fork-p34-purged");
+    const sourceRunId = RunId.make("p34-purged-source-run");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("p34-purged-create"),
+      threadId: sourceThreadId,
+      projectId: ProjectId.make("p34-purged-project"),
+      title: "Infra Team Leader",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("p34-purged-source-run"),
+          type: "run.created",
+          threadId: sourceThreadId,
+          runId: sourceRunId,
+          occurredAt: now,
+          payload: {
+            id: sourceRunId,
+            threadId: sourceThreadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("p34-purged-source-message"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.fork",
+      commandId: CommandId.make("p34-purged-fork"),
+      sourceThreadId,
+      targetThreadId,
+      sourcePoint: { type: "run", runId: sourceRunId },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    // The source deleted and purged before it ran (P12 removes every row naming it; P34 keeps a source with a live
+    // fork, but one purged before P34 is gone for good): the fork's transfer still names it.
+    yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${sourceThreadId}`;
+    yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE thread_id = ${sourceThreadId}`;
+
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("p34-purged-send"),
+      threadId: targetThreadId,
+      messageId: MessageId.make("p34-purged-send"),
+      text: "infra team leader, are you there?",
+      attachments: [],
+      createdBy: "user",
+      creationSource: "web",
+      dispatchMode: { type: "start_immediately" },
+    });
+    const fork = yield* orchestrator.getThreadProjection(targetThreadId);
+    assert.lengthOf(fork.runs, 1);
+    const transfer = fork.contextTransfers.find((t) => t.type === "fork");
+    assert.equal(transfer?.status, "failed");
+    assert.include(transfer?.error ?? "", sourceThreadId);
+    assert.isTrue(
+      fork.visibleTurnItems.some(
+        (row) =>
+          row.item.type === "user_message" && row.item.text === "infra team leader, are you there?",
+      ) || fork.messages.some((m) => m.text === "infra team leader, are you there?"),
+    );
+  }).pipe(Effect.provide(purgedSourceLayer)),
 );
