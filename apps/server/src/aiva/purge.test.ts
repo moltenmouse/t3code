@@ -395,6 +395,17 @@ describe("a deleted thread waits for the sidecar", () => {
     expect(purgeDue({ acknowledged: false, deletedAtMs: 0, nowMs: day })).toBe(true);
   });
 
+  it("but never while a thread forked from it is still in use (P34, AIV-663)", () => {
+    const day = 24 * 60 * 60 * 1000;
+    expect(purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 2 * day, liveForks: 1 })).toBe(
+      false,
+    );
+    expect(purgeDue({ acknowledged: false, deletedAtMs: 0, nowMs: 30 * day, liveForks: 2 })).toBe(
+      false,
+    );
+    expect(purgeDue({ acknowledged: true, deletedAtMs: 0, nowMs: 1, liveForks: 0 })).toBe(true);
+  });
+
   it("whose acknowledgement is beside aiva.json, named by the thread id's hash", () => {
     const dir = purgeAckDir("/t3/aiva.json");
     expect(dir).toBe("/t3/aiva-purge");

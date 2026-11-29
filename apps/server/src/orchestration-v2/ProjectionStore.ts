@@ -4574,11 +4574,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           }
         }
 
+        // Aiva P34 (AIV-663): a fork outlives its source. A source deleted before P34 (or by anything else that
+        // removes a thread's rows) is gone for good; the fork then reads as its own rows, not as a missing thread,
+        // so it can still be opened, followed and counted.
         const sourceProjection = yield* readProjection(
           forkedFrom.threadId,
           new Set([...seenThreadIds, threadId]),
           sourceWindow,
-        );
+        ).pipe(Effect.catchIf(isProjectionStoreThreadNotFoundError, () => Effect.succeed(null)));
         return {
           ...projection,
           visibleTurnItems: buildVisibleTurnItems({

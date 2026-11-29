@@ -330,6 +330,8 @@ interface DeletedThread {
   readonly deleted_at: string;
   readonly worktree_path: string | null;
   readonly workspace_root: string | null;
+  /** P34: threads not deleted that were forked from it. */
+  readonly live_forks: number;
 }
 
 /** Each table and column naming a thread whose rows are that thread's own. */
@@ -401,12 +403,17 @@ export function purgeAckPath(dir: string, threadId: string): string {
   );
 }
 
-/** Whether a deleted thread may be purged: the sidecar acknowledged it, or never did for a day. */
+/**
+ * Whether a deleted thread may be purged: the sidecar acknowledged it, or never did for a day. Never while a live
+ * thread was forked from it (P34): a fork reads its history and first turn through its source.
+ */
 export function purgeDue(input: {
   readonly acknowledged: boolean;
   readonly deletedAtMs: number;
   readonly nowMs: number;
+  readonly liveForks?: number;
 }): boolean {
+  if ((input.liveForks ?? 0) > 0) return false;
   return input.acknowledged || input.nowMs - input.deletedAtMs >= ACK_FALLBACK_MS;
 }
 
@@ -567,7 +574,9 @@ const make = Effect.gen(function* () {
     if (loadAivaSettings() === null) return;
     const deleted = yield* sql<DeletedThread>`
       SELECT t.thread_id, t.deleted_at,
-        json_extract(t.payload_json, '$.worktreePath') AS worktree_path, p.workspace_root
+        json_extract(t.payload_json, '$.worktreePath') AS worktree_path, p.workspace_root,
+        (SELECT COUNT(*) FROM orchestration_v2_projection_threads f
+          WHERE f.deleted_at IS NULL AND json_extract(f.payload_json, '$.forkedFrom.threadId') = t.thread_id) AS live_forks
       FROM orchestration_v2_projection_threads t
       LEFT JOIN projection_projects p ON p.project_id = t.project_id
       WHERE t.deleted_at IS NOT NULL
@@ -584,7 +593,14 @@ const make = Effect.gen(function* () {
     });
     for (const thread of deleted) {
       const acknowledged = exists(purgeAckPath(acks, thread.thread_id));
-      if (!purgeDue({ acknowledged, deletedAtMs: Date.parse(thread.deleted_at), nowMs: now }))
+      if (
+        !purgeDue({
+          acknowledged,
+          deletedAtMs: Date.parse(thread.deleted_at),
+          nowMs: now,
+          liveForks: thread.live_forks,
+        })
+      )
         continue;
       // Its own cleanup (stopping sessions, terminals, attachments) must have finished first.
       const pending = yield* sql<{ n: number }>`
