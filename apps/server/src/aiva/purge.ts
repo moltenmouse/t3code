@@ -330,7 +330,32 @@ interface DeletedThread {
   readonly deleted_at: string;
   readonly worktree_path: string | null;
   readonly workspace_root: string | null;
+  /** P35: 1 when a thread not deleted descends from it by forks, however many deleted forks lie between. */
+  readonly live_descendants: number;
 }
+
+/** The deleted threads, each with whether a live thread still reads through it (P35: every fork source up a chain). */
+export const deletedThreads = Effect.fn("AivaPurge.deletedThreads")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<DeletedThread>`
+    WITH RECURSIVE kept(thread_id) AS (
+      SELECT json_extract(payload_json, '$.forkedFrom.threadId')
+      FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL AND json_extract(payload_json, '$.forkedFrom.threadId') IS NOT NULL
+      UNION
+      SELECT json_extract(source.payload_json, '$.forkedFrom.threadId')
+      FROM orchestration_v2_projection_threads source
+      JOIN kept ON source.thread_id = kept.thread_id
+      WHERE json_extract(source.payload_json, '$.forkedFrom.threadId') IS NOT NULL
+    )
+    SELECT t.thread_id, t.deleted_at,
+      json_extract(t.payload_json, '$.worktreePath') AS worktree_path, p.workspace_root,
+      EXISTS (SELECT 1 FROM kept WHERE kept.thread_id = t.thread_id) AS live_descendants
+    FROM orchestration_v2_projection_threads t
+    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+    WHERE t.deleted_at IS NOT NULL
+  `;
+});
 
 /** Each table and column naming a thread whose rows are that thread's own. */
 const threadColumns = Effect.fn("AivaPurge.threadColumns")(function* () {
@@ -401,12 +426,17 @@ export function purgeAckPath(dir: string, threadId: string): string {
   );
 }
 
-/** Whether a deleted thread may be purged: the sidecar acknowledged it, or never did for a day. */
+/**
+ * Whether a deleted thread may be purged: the sidecar acknowledged it, or never did for a day. Never while a live
+ * thread descends from it by forks (P35): a fork reads its history and first turn through its sources.
+ */
 export function purgeDue(input: {
   readonly acknowledged: boolean;
   readonly deletedAtMs: number;
   readonly nowMs: number;
+  readonly liveDescendants?: number;
 }): boolean {
+  if ((input.liveDescendants ?? 0) > 0) return false;
   return input.acknowledged || input.nowMs - input.deletedAtMs >= ACK_FALLBACK_MS;
 }
 
@@ -565,13 +595,7 @@ const make = Effect.gen(function* () {
   const sweep = Effect.gen(function* () {
     // Read each time: the sidecar may write aiva.json after t3 starts.
     if (loadAivaSettings() === null) return;
-    const deleted = yield* sql<DeletedThread>`
-      SELECT t.thread_id, t.deleted_at,
-        json_extract(t.payload_json, '$.worktreePath') AS worktree_path, p.workspace_root
-      FROM orchestration_v2_projection_threads t
-      LEFT JOIN projection_projects p ON p.project_id = t.project_id
-      WHERE t.deleted_at IS NOT NULL
-    `;
+    const deleted = yield* deletedThreads();
     const now = yield* Clock.currentTimeMillis;
     const acks = purgeAckDir();
     const homes = agentHomes(
@@ -584,7 +608,14 @@ const make = Effect.gen(function* () {
     });
     for (const thread of deleted) {
       const acknowledged = exists(purgeAckPath(acks, thread.thread_id));
-      if (!purgeDue({ acknowledged, deletedAtMs: Date.parse(thread.deleted_at), nowMs: now }))
+      if (
+        !purgeDue({
+          acknowledged,
+          deletedAtMs: Date.parse(thread.deleted_at),
+          nowMs: now,
+          liveDescendants: thread.live_descendants,
+        })
+      )
         continue;
       // Its own cleanup (stopping sessions, terminals, attachments) must have finished first.
       const pending = yield* sql<{ n: number }>`

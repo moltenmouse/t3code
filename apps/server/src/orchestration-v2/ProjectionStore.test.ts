@@ -276,6 +276,43 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   return threadId;
 });
 
+it.effect("reads a fork whose source thread is gone as its own rows (Aiva P35, AIV-663)", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const parentId = yield* addRolledBackRecoveryCandidate("p34-source-gone");
+    const parent = yield* store.getThreadProjection(parentId);
+    const forkId = ThreadId.make("thread:p34-source-gone:fork");
+    yield* store.apply({
+      id: EventId.make("event:p34-source-gone:fork"),
+      type: "thread.created",
+      threadId: forkId,
+      occurredAt: parent.thread.createdAt,
+      payload: {
+        ...parent.thread,
+        id: forkId,
+        forkedFrom: { type: "run", threadId: parentId, runId: parent.runs[0]!.id },
+      },
+    });
+    const before = yield* store.getThreadProjection(forkId);
+    assert.isAbove(
+      before.visibleTurnItems.filter((row) => row.visibility === "inherited").length,
+      0,
+    );
+    // The source purged (P12 removes every row naming it): before P35 every read of the fork failed as a missing
+    // thread, so t3 answered 404 for it and the apps could no longer show it.
+    yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${parentId}`;
+    const after = yield* store.getThreadProjection(forkId);
+    assert.equal(after.thread.id, forkId);
+    assert.deepEqual(
+      after.visibleTurnItems.filter((row) => row.visibility === "inherited"),
+      [],
+    );
+    const records = yield* store.getThreadRecords(forkId, ["runs"]);
+    assert.equal(records.thread.id, forkId);
+  }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
+);
+
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
