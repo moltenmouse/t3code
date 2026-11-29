@@ -17,11 +17,12 @@ import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
+import { aivaEventRetention } from "../aiva/eventRetention.ts";
 import { forkParked } from "../serverActivation.ts";
 
 // Bound each reclaim pass to one minute of churn.
 const RECLAIM_PAGES_PER_PASS = 1024;
-const COMPACTION_INTERVAL = Duration.hours(6);
+const COMPACTION_INTERVAL = aivaEventRetention()?.interval ?? Duration.hours(6);
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,

@@ -1,4 +1,9 @@
-import { assert, it } from "@effect/vitest";
+// @effect-diagnostics nodeBuiltinImport:off -- the aiva retention case writes an aiva.json.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { afterEach, assert, it } from "@effect/vitest";
 import {
   EventId,
   NodeId,
@@ -299,6 +304,39 @@ it.effect("prunes events the projections cover once the retained day has passed"
       ),
       ["Review prompt A. ".repeat(40)],
     );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+// aiva P34: with aiva.json the log keeps two hours, not a day.
+const previousAivaSettings = process.env.T3CODE_AIVA_SETTINGS;
+const aivaDirs: Array<string> = [];
+afterEach(() => {
+  if (previousAivaSettings === undefined) delete process.env.T3CODE_AIVA_SETTINGS;
+  else process.env.T3CODE_AIVA_SETTINGS = previousAivaSettings;
+  for (const dir of aivaDirs.splice(0)) NodeFS.rmSync(dir, { recursive: true, force: true });
+});
+function useAivaJson() {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "aiva-event-retention-"));
+  aivaDirs.push(dir);
+  NodeFS.writeFileSync(NodePath.join(dir, "aiva.json"), "{}");
+  process.env.T3CODE_AIVA_SETTINGS = NodePath.join(dir, "aiva.json");
+}
+it.effect("prunes after two hours with aiva.json", () =>
+  Effect.gen(function* () {
+    yield* Effect.sync(useAivaJson);
+    const sink = yield* EventSink.EventSinkV2;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:prune-aiva");
+    yield* sink.write({ events: [threadCreated(makeThread(threadId, now), now)] });
+    for (const revision of [0, 1, 2]) {
+      yield* sink.write({ events: [itemEvent(threadId, now, itemSpecs[0], revision)] });
+    }
+    assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
+    yield* TestClock.adjust("119 minutes");
+    assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 0);
+    yield* TestClock.adjust("1 minute");
+    assert.equal((yield* maintenance.pruneEventStore()).deletedEventCount, 2);
   }).pipe(Effect.provide(layerTest)),
 );
 

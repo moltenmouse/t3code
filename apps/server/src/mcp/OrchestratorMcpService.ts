@@ -909,6 +909,7 @@ function threadDetail(
   scope: McpInvocationScope,
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "runtimeRequests">,
   itemCount: number,
+  runCount: number,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   firstPage: boolean,
@@ -950,7 +951,7 @@ function threadDetail(
     worktreePath: projection.thread.worktreePath,
     parentThreadId: projection.thread.lineage.parentThreadId,
     relationshipToParent: projection.thread.lineage.relationshipToParent,
-    runCount: projection.runs.length,
+    runCount,
     itemCount,
     pendingRequestCount: projection.runtimeRequests.filter(
       (request) => request.status === "pending",
@@ -1385,6 +1386,7 @@ const make = Effect.gen(function* () {
   const loadReadableThread = Effect.fn("OrchestratorMcpService.loadReadableThread")(function* (
     scope: McpInvocationScope,
     threadId: ThreadId,
+    runLimit: number,
   ) {
     const { parent } = yield* loadCaller(scope, []);
     const shell = yield* threadManagement
@@ -1398,6 +1400,34 @@ const make = Effect.gen(function* () {
       );
     }
     const input = { projectId: shell.projectId, threadId };
+    // aiva P34: only a caller reading its own subagent's thread acknowledges task results, which
+    // needs every run. Other reads take the latest runs, active runs and pending requests: decoding
+    // every run and provider turn made each read of a long thread cost its whole history.
+    const readsOwnTask =
+      parent !== undefined &&
+      shell.lineage.parentThreadId === parent.thread.id &&
+      shell.lineage.relationshipToParent === "subagent";
+    if (!readsOwnTask) {
+      const recent = yield* threadManagement
+        .getProjectThreadRecords(input, ["runs", "runtimeRequests"], {
+          latestRunCount: runLimit,
+          runStatuses: ThreadManagementService.ACTIVE_RUN_STATUSES,
+          runtimeRequestStatuses: ["pending"],
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+      const { providerTurns } = yield* threadManagement
+        .getProjectThreadRecords(input, ["providerTurns"], {
+          providerTurnAttemptIds: recent.runs.flatMap((run) =>
+            run.activeAttemptId === null ? [] : [run.activeAttemptId],
+          ),
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+      const runCount = yield* threadManagement
+        .getRunCount(threadId)
+        .pipe(Effect.mapError(threadManagementFailure));
+      const target = { ...recent, providerTurns, contextTransfers: [] };
+      return { parent, target, shell, runCount } as const;
+    }
     // Transfers are needed only to acknowledge a caller's child-task result.
     const records =
       parent === undefined
@@ -1411,7 +1441,7 @@ const make = Effect.gen(function* () {
             "contextTransfers",
           ]);
     const target = yield* records.pipe(Effect.mapError(threadManagementFailure));
-    return { parent, target, shell } as const;
+    return { parent, target, shell, runCount: target.runs.length } as const;
   });
 
   const loadProviders = providerRegistry.getProviders;
@@ -3204,7 +3234,12 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadListResult;
     }),
     readThread: Effect.fn("OrchestratorMcpService.readThread")(function* (scope, input) {
-      const { parent, target, shell } = yield* loadReadableThread(scope, input.threadId);
+      const runLimit = input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT;
+      const { parent, target, shell, runCount } = yield* loadReadableThread(
+        scope,
+        input.threadId,
+        runLimit,
+      );
       const view = input.view ?? "messages";
       const limit = input.limit ?? DEFAULT_THREAD_READ_LIMIT;
       const maxChars = input.maxCharsPerItem ?? DEFAULT_THREAD_ITEM_MAX_CHARS;
@@ -3244,6 +3279,7 @@ const make = Effect.gen(function* () {
         scope,
         target,
         timeline.totalItems,
+        runCount,
         shell,
         yield* Clock.currentTimeMillis,
         input.afterPosition === undefined &&
@@ -3252,7 +3288,7 @@ const make = Effect.gen(function* () {
       );
       const recentRuns = target.runs
         .toSorted((left, right) => right.ordinal - left.ordinal)
-        .slice(0, input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT)
+        .slice(0, runLimit)
         .map((run) => threadRun(target, run));
       const { items, start } = timelineItemsWithinBudget(
         { thread, recentRuns, nextPosition: null, hasMore: false, earlierPosition: null },

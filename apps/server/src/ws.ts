@@ -1244,7 +1244,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             const threadId = stored.event.threadId;
             const shell =
               batchedShells === null
-                ? yield* threadManagement.getThreadShell(threadId)
+                ? yield* threadManagement.getThreadShellAfterEvent(threadId, stored.sequence)
                 : (batchedShells.get(threadId) ?? null);
             return shellStreamItemFromThreadShell({ stored, shell });
           }),
