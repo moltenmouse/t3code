@@ -451,7 +451,10 @@ export interface OrchestratorV2Shape {
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, OrchestratorV2Error>;
   readonly getLatestUserTurnItemId: (
     threadId: ThreadId,
-  ) => Effect.Effect<TurnItemId | null, OrchestratorV2Error>;
+  ) => Effect.Effect<
+    { readonly turnItemId: TurnItemId | null; readonly complete: boolean },
+    OrchestratorV2Error
+  >;
   readonly getMessagesById: (
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,

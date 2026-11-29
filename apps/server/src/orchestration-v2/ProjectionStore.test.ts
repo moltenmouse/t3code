@@ -299,6 +299,12 @@ it.effect("reads a fork whose source thread is gone as its own rows (Aiva P35, A
       before.visibleTurnItems.filter((row) => row.visibility === "inherited").length,
       0,
     );
+    // aiva P34: the fork's prompts are its source's, which the latest-user-message lookup
+    // doesn't read, so it says it can't tell rather than that there is none.
+    assert.deepEqual(yield* store.getLatestUserTurnItemId(forkId), {
+      turnItemId: null,
+      complete: false,
+    });
     // The source purged (P12 removes every row naming it): before P35 every read of the fork failed as a missing
     // thread, so t3 answered 404 for it and the apps could no longer show it.
     yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ${parentId}`;
@@ -4245,19 +4251,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
       yield* setOldRunStatus("completed");
       // aiva P34: the newest user message the timeline shows, however far back.
-      assert.equal(
-        yield* projectionStore.getLatestUserTurnItemId(threadId),
-        "turn-item:bounded-sql-history:1000",
-      );
+      assert.deepEqual(yield* projectionStore.getLatestUserTurnItemId(threadId), {
+        turnItemId: "turn-item:bounded-sql-history:1000",
+        complete: true,
+      });
       const setNewestRunStatus = (status: "rolled_back" | "completed") => sql`
         UPDATE orchestration_v2_projection_runs
         SET status = ${status}, payload_json = json_set(payload_json, '$.status', ${status})
         WHERE run_id = 'run:bounded-sql-history:1000'`;
       yield* setNewestRunStatus("rolled_back");
-      assert.equal(
-        yield* projectionStore.getLatestUserTurnItemId(threadId),
-        "turn-item:bounded-sql-history:1",
-      );
+      assert.deepEqual(yield* projectionStore.getLatestUserTurnItemId(threadId), {
+        turnItemId: "turn-item:bounded-sql-history:1",
+        complete: true,
+      });
       yield* setNewestRunStatus("completed");
 
       const retainedRequestPlan = yield* sql<{ readonly detail: string }>`

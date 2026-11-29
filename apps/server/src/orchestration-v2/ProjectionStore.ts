@@ -518,10 +518,16 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<ProjectionTimelinePage, ProjectionStoreV2Error>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
-  /** aiva P34: the newest user message the thread's own timeline shows, however far back. */
+  /**
+   * aiva P34: the newest user message among the thread's own rows, however far back. Not
+   * `complete` when it has none and inherits a fork source's rows, which this doesn't read.
+   */
   readonly getLatestUserTurnItemId: (
     threadId: ThreadId,
-  ) => Effect.Effect<TurnItemId | null, ProjectionStoreV2Error>;
+  ) => Effect.Effect<
+    { readonly turnItemId: TurnItemId | null; readonly complete: boolean },
+    ProjectionStoreV2Error
+  >;
   /** Bytes of tool output a transcript export is sure to hold, or 0 when it can fit in `limit`. */
   readonly getTranscriptByteFloor: (
     threadId: ThreadId,
@@ -6735,7 +6741,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ...(row.input_intent === null ? {} : { inputIntent: row.input_intent }),
           }),
         );
-        return found === undefined ? null : TurnItemId.make(found.turn_item_id);
+        if (found !== undefined) {
+          return { turnItemId: TurnItemId.make(found.turn_item_id), complete: true };
+        }
+        const inherits = yield* sql`
+          SELECT 1 FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId}
+            AND json_extract(payload_json, '$.forkedFrom.type') IS 'run'
+            AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1`;
+        return { turnItemId: null, complete: inherits.length === 0 };
       },
       (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
     );

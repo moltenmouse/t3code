@@ -413,9 +413,13 @@ const EnvironmentOrchestrationSnapshotErrors = [
   EnvironmentScopeRequiredError,
   EnvironmentInternalError,
 ] as const;
-/** aiva P34: the newest user message a thread's own timeline shows, for a client to read by id. */
+/**
+ * aiva P34: the newest user message among a thread's own rows, for a client to read by id. Not
+ * `complete` for a fork with none of its own: its inherited rows weren't looked at.
+ */
 export const OrchestrationV2ThreadLatestUserMessage = Schema.Struct({
   turnItemId: Schema.NullOr(TurnItemId),
+  complete: Schema.Boolean,
 });
 export type OrchestrationV2ThreadLatestUserMessage =
   typeof OrchestrationV2ThreadLatestUserMessage.Type;
