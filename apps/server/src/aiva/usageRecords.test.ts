@@ -3,7 +3,9 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { usageRecordsPage } from "./usageRecords.ts";
+import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
+
+import { MAX_FAILURE_OUTPUT, outputFailedSql, usageRecordsPage } from "./usageRecords.ts";
 
 const now = "2026-11-30T09:00:00.000Z";
 const BODY = "x".repeat(100_000);
@@ -129,31 +131,73 @@ describe("usage records (P36)", () => {
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
-  it.effect("read a thread without runs whole, and refuse one t3 doesn't have", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+  it.effect(
+    "page a thread without runs by its provider turns, and refuse one t3 doesn't have",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
         VALUES ('sub', 'p', 's', 'claudeAgent', 'full-access', 'default', ${now}, ${now}, '{"id":"sub"}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
-        VALUES ('pt:1', 'sub', 'pth', 'n', 1, 'completed', '{"id":"pt:1"}')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
-        VALUES ('i:1', 'sub', 'pt:1', 1, 'dynamic_tool', 'failed', ${now}, '{"outputIndicatesFailure":true}')`;
-      const page = yield* usageRecordsPage("sub", 0, 100);
-      expect(page.runs).toEqual([]);
-      expect(page.providerTurns.map((t) => t.id)).toEqual(["pt:1"]);
-      expect(page.turnItems).toEqual([
-        {
+        for (const n of [1, 2, 3]) {
+          yield* sql`INSERT INTO orchestration_v2_projection_provider_turns (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+          VALUES (${`pt:${n}`}, 'sub', 'pth', 'n', ${n}, 'completed', ${JSON.stringify({ id: `pt:${n}` })})`;
+          yield* sql`INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json)
+          VALUES (${`i:${n}`}, 'sub', ${`pt:${n}`}, ${n}, 'dynamic_tool', 'failed', ${now}, ${JSON.stringify({ outputIndicatesFailure: true, output: BODY })})`;
+        }
+        const first = yield* usageRecordsPage("sub", 0, 2);
+        expect(first.runs).toEqual([]);
+        expect(first.providerTurns.map((t) => t.id)).toEqual(["pt:1", "pt:2"]);
+        expect(first.turnItems[0]).toEqual({
           id: "i:1",
           type: "dynamic_tool",
           status: "failed",
           runId: null,
           providerTurnId: "pt:1",
           outputIndicatesFailure: true,
-        },
-      ]);
-      expect(page.nextAfterRun).toBeNull();
-      const missing = yield* usageRecordsPage("nope", 0, 100).pipe(Effect.flip);
-      expect(missing._tag).toBe("AivaUsageRecordsNoSuchThread");
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+        });
+        expect(first.turnItems.map((i) => i.id)).toEqual(["i:1", "i:2"]);
+        expect(first.nextAfterRun).not.toBeNull();
+        const last = yield* usageRecordsPage("sub", first.nextAfterRun ?? 0, 2);
+        expect(last.providerTurns.map((t) => t.id)).toEqual(["pt:3"]);
+        expect(last.turnItems.map((i) => i.id)).toEqual(["i:3"]);
+        expect(last.nextAfterRun).toBeNull();
+        const missing = yield* usageRecordsPage("nope", 0, 100).pipe(Effect.flip);
+        expect(missing._tag).toBe("AivaUsageRecordsNoSuchThread");
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "work out a command's failure from its output in SQLite as the wire projection does",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const filler = "ok\n".repeat(5_000);
+        const outputs = [
+          "",
+          "all good",
+          "cat: x: No such file or directory",
+          "bash: foo: command not found",
+          "Error: ENOENT: no such file",
+          "Process exited with exit code 2",
+          "exit code: 1",
+          "Exit Code:3",
+          "exit code 0",
+          "exit code  7",
+          "exit code\t1",
+          "Get-Item : Cannot find path 'C:\\x' because it does not exist.",
+          "The term 'foo' is not recognized as the name of a cmdlet",
+          "not found",
+          "exited",
+          `${filler}command not found`,
+          `${"y".repeat(MAX_FAILURE_OUTPUT)}command not found`,
+        ];
+        for (const output of outputs) {
+          const [row] = yield* sql<{
+            readonly failed: number;
+          }>`SELECT ${outputFailedSql(sql, output)} AS failed`;
+          const wire = toolOutputIndicatesFailure(output.slice(0, MAX_FAILURE_OUTPUT));
+          expect([output.slice(0, 60), row?.failed === 1]).toEqual([output.slice(0, 60), wire]);
+        }
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

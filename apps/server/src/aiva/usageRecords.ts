@@ -1,14 +1,14 @@
 /**
- * P36 (Aiva): `GET /api/aiva/usage-records?threadId=…&afterRun=…&runs=…` pages a thread's runs with only what the
- * sidecar's usage count reads, so no count loads a whole thread (AIV-666). Turn item fields are picked in SQLite, so
- * bodies never reach the heap. AIVA_PATCHES.md (P36) has the answer's shape.
+ * P36 (Aiva): `GET /api/aiva/usage-records?threadId=…&afterRun=…&runs=…` pages a thread's runs (a run-less thread's
+ * provider turns) with only what the sidecar's usage count reads, so no count loads a whole thread (AIV-666). Turn
+ * item fields and failure flags are worked out in SQLite: no body or output reaches the heap. Shape: AIVA_PATCHES P36.
  */
 import { AuthOrchestrationReadScope } from "@t3tools/contracts";
-import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as Statement from "effect/sql/Statement";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -19,7 +19,7 @@ const MAX_RUNS = 500;
 // As the wire projection: a checkpoint lists this many files and totals the rest.
 const MAX_CHECKPOINT_FILES = 200;
 // As the wire projection: a command without an exit code fails by this much of its output.
-const MAX_FAILURE_OUTPUT = 32_768;
+export const MAX_FAILURE_OUTPUT = 32_768;
 
 type Json = Record<string, unknown>;
 
@@ -31,9 +31,7 @@ interface ItemRow {
   readonly providerTurnId: string | null;
   readonly messageId: string | null;
   readonly createdBy: string | null;
-  readonly exitCode: number | null;
   readonly failed: number | null;
-  readonly output: string | null;
   readonly input: string | null;
   readonly changes: string | null;
 }
@@ -48,14 +46,7 @@ function slimItem(row: ItemRow): Json {
   if (row.providerTurnId !== null) out.providerTurnId = row.providerTurnId;
   if (row.messageId !== null) out.messageId = row.messageId;
   if (row.createdBy !== null) out.createdBy = row.createdBy;
-  const failed =
-    row.type === "command_execution" && row.exitCode !== null
-      ? row.exitCode !== 0
-      : row.failed === 1 ||
-        (row.type === "command_execution" &&
-          row.output !== null &&
-          toolOutputIndicatesFailure(row.output.slice(0, MAX_FAILURE_OUTPUT)));
-  if (failed) out.outputIndicatesFailure = true;
+  if (row.failed === 1) out.outputIndicatesFailure = true;
   if (row.input !== null) out.input = row.input;
   if (row.changes !== null) {
     out.changes = JSON.parse(row.changes);
@@ -84,84 +75,11 @@ function slimCheckpoint(checkpoint: Json): Json {
 
 class NoSuchThread extends Schema.TaggedError<NoSuchThread>()("AivaUsageRecordsNoSuchThread", {}) {}
 
-/** One page of a thread's usage records (see the module comment). */
-export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
+/** What every page carries besides its runs: the thread's provider threads, sessions and sub-agents. */
+const threadRecords = Effect.fn("aiva.usageRecords.threadRecords")(function* (
+  sql: SqlClient.SqlClient,
   threadId: string,
-  afterRun: number,
-  runLimit: number,
 ) {
-  const sql = yield* SqlClient.SqlClient;
-  const threadRows = yield* sql<{ readonly payload_json: string }>`
-    SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
-  if (threadRows[0] === undefined) return yield* new NoSuchThread();
-  const runRows = yield* sql<{ readonly payload_json: string; readonly ordinal: number }>`
-    SELECT payload_json, ordinal FROM orchestration_v2_projection_runs
-    WHERE thread_id = ${threadId} AND ordinal > ${afterRun}
-    ORDER BY ordinal ASC LIMIT ${runLimit + 1}`;
-  const more = runRows.length > runLimit;
-  const pageRuns = runRows.slice(0, runLimit);
-  const runs = pageRuns.map((r) => parse(r.payload_json));
-  const runIds = ids(runs.map((r) => r.id));
-  // A thread that never ran is read whole: its provider turns are its turns.
-  const runless = afterRun === 0 && runs.length === 0;
-
-  const attempts = (yield* sql<{ readonly payload_json: string }>`
-    SELECT payload_json FROM orchestration_v2_projection_run_attempts
-    WHERE thread_id = ${threadId} AND run_id IN (SELECT value FROM json_each(${runIds}))
-    ORDER BY run_id, attempt_ordinal`).map((r) => parse(r.payload_json));
-  const providerTurns = (yield* runless
-    ? sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_provider_turns
-        WHERE thread_id = ${threadId} ORDER BY provider_thread_id ASC, ordinal ASC`
-    : sql<{ readonly payload_json: string }>`
-        SELECT payload_json FROM orchestration_v2_projection_provider_turns
-        WHERE thread_id = ${threadId}
-          AND run_attempt_id IN (SELECT value FROM json_each(${ids(attempts.map((a) => a.id))}))
-        ORDER BY provider_thread_id ASC, ordinal ASC`).map((r) => parse(r.payload_json));
-  const checkpoints = (yield* sql<{ readonly payload_json: string }>`
-    SELECT payload_json FROM orchestration_v2_projection_checkpoints
-    WHERE thread_id = ${threadId} AND run_id IN (SELECT value FROM json_each(${runIds}))
-    ORDER BY scope_id ASC, ordinal_within_scope ASC`).map((r) =>
-    slimCheckpoint(parse(r.payload_json)),
-  );
-
-  // The fields of a turn item a count reads, picked in SQLite: bodies never reach the heap.
-  const itemColumns = sql`
-    turn_item_id AS id, type, status, run_id AS runId, provider_turn_id AS providerTurnId,
-    json_extract(payload_json, '$.messageId') AS messageId,
-    json_extract(payload_json, '$.createdBy') AS createdBy,
-    CASE WHEN type = 'command_execution' THEN json_extract(payload_json, '$.exitCode') END AS exitCode,
-    json_extract(payload_json, '$.outputIndicatesFailure') AS failed,
-    CASE WHEN type = 'command_execution' AND json_type(payload_json, '$.exitCode') IS NULL
-      THEN substr(json_extract(payload_json, '$.output'), 1, ${MAX_FAILURE_OUTPUT}) END AS output,
-    CASE WHEN type = 'command_execution'
-      AND instr(json_extract(payload_json, '$.input'), 'worktree') > 0
-      THEN json_extract(payload_json, '$.input') END AS input,
-    CASE WHEN type = 'file_change' THEN (
-      SELECT json_group_array(json_object('path', json_extract(c.value, '$.path'),
-        'operation', json_extract(c.value, '$.operation')))
-      FROM json_each(payload_json, '$.changes') AS c) END AS changes`;
-  const itemRows = yield* runless
-    ? sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ${threadId} ORDER BY ordinal ASC, turn_item_id ASC`
-    : sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
-        WHERE run_id IN (SELECT value FROM json_each(${runIds})) AND thread_id = ${threadId}
-        ORDER BY ordinal ASC, turn_item_id ASC`;
-  const turnItems = itemRows.map(slimItem);
-  // A run's own message filed under another run (or none), as the full projection would show it.
-  const shown = new Set(turnItems.map((i) => i.messageId).filter((m) => m !== undefined));
-  const missing = runs
-    .map((r) => r.userMessageId)
-    .filter((m) => typeof m === "string" && !shown.has(m));
-  if (missing.length > 0) {
-    const extra =
-      yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
-      WHERE thread_id = ${threadId} AND type = 'user_message'
-        AND json_extract(payload_json, '$.messageId') IN (SELECT value FROM json_each(${ids(missing)}))
-      ORDER BY ordinal ASC, turn_item_id ASC`;
-    turnItems.push(...extra.map(slimItem));
-  }
-
   const pick = (row: { readonly payload_json: string }) => {
     const p = parse(row.payload_json);
     return {
@@ -188,16 +106,139 @@ export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
     WHERE thread_id = ${threadId} AND child_thread_id IS NOT NULL`;
 
   return {
+    providerThreads,
+    providerSessions,
+    subagents: subagents.map((s) => ({ childThreadId: s.childThreadId })),
+  };
+});
+
+/**
+ * `toolOutputIndicatesFailure` (shared/toolOutput.ts) over the first MAX_FAILURE_OUTPUT characters of a command's
+ * output, in SQLite: the output is read there and only the flag comes back. Whitespace in the exit-code patterns
+ * is matched as up to two spaces or a colon, which is how commands print it.
+ */
+export const outputFailedSql = (
+  sql: SqlClient.SqlClient,
+  output: Statement.Fragment | string,
+) => sql`
+  (SELECT COALESCE(
+    o LIKE '%file not found%' OR o LIKE '%no files found%' OR o LIKE '%enoent%' OR o LIKE '%no such file%'
+    OR o LIKE '%commandnotfoundexception%' OR o LIKE '%command not found%'
+    OR o LIKE '%is not recognized as the name of a cmdlet%'
+    OR o LIKE '%a parameter cannot be found that matches parameter name%'
+    OR (o LIKE '%cannot find path%' AND o LIKE '%because it does not exist%')
+    OR (o LIKE '%is not recognized%' AND o LIKE '%the term ''%')
+    OR o GLOB '*exit code[: ][1-9]*' OR o GLOB '*exit code[: ] [1-9]*' OR o GLOB '*exit code [: ] [1-9]*'
+    OR o GLOB '*exit code [:][1-9]*', 0)
+  FROM (SELECT value AS o FROM json_each(json_array(replace(replace(replace(
+    lower(substr(${output}, 1, ${MAX_FAILURE_OUTPUT})), char(9), ' '), char(10), ' '), char(13), ' ')))))`;
+
+/** One page of a thread's usage records (see the module comment). */
+export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
+  threadId: string,
+  after: number,
+  limit: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const threadRows = yield* sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
+  if (threadRows[0] === undefined) return yield* new NoSuchThread();
+
+  // The fields of a turn item a count reads, picked in SQLite: bodies never reach the heap.
+  const itemColumns = sql`
+    turn_item_id AS id, type, status, run_id AS runId, provider_turn_id AS providerTurnId,
+    json_extract(payload_json, '$.messageId') AS messageId,
+    json_extract(payload_json, '$.createdBy') AS createdBy,
+    CASE
+      WHEN type = 'command_execution' AND json_extract(payload_json, '$.exitCode') IS NOT NULL
+        THEN json_extract(payload_json, '$.exitCode') <> 0
+      WHEN json_extract(payload_json, '$.outputIndicatesFailure') = 1 THEN 1
+      WHEN type = 'command_execution'
+        THEN ${outputFailedSql(sql, sql.literal("json_extract(payload_json, '$.output')"))}
+      ELSE 0 END AS failed,
+    CASE WHEN type = 'command_execution'
+      AND instr(json_extract(payload_json, '$.input'), 'worktree') > 0
+      THEN json_extract(payload_json, '$.input') END AS input,
+    CASE WHEN type = 'file_change' THEN (
+      SELECT json_group_array(json_object('path', json_extract(c.value, '$.path'),
+        'operation', json_extract(c.value, '$.operation')))
+      FROM json_each(payload_json, '$.changes') AS c) END AS changes`;
+
+  const hasRuns =
+    (yield* sql`SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId} LIMIT 1`)
+      .length > 0;
+  if (!hasRuns) {
+    // A thread that never ran (a native sub-agent's): its provider turns are its turns, paged by row.
+    const turnRows = yield* sql<{ readonly payload_json: string; readonly cursor: number }>`
+      SELECT payload_json, rowid AS cursor FROM orchestration_v2_projection_provider_turns
+      WHERE thread_id = ${threadId} AND rowid > ${after} ORDER BY rowid ASC LIMIT ${limit + 1}`;
+    const pageTurns = turnRows.slice(0, limit);
+    const providerTurns = pageTurns.map((r) => parse(r.payload_json));
+    const turnItems =
+      (yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
+      WHERE provider_turn_id IN (SELECT value FROM json_each(${ids(providerTurns.map((t) => t.id))}))
+        AND thread_id = ${threadId}
+      ORDER BY ordinal ASC, turn_item_id ASC`).map(slimItem);
+    return {
+      ...(yield* threadRecords(sql, threadId)),
+      thread: parse(threadRows[0].payload_json),
+      runs: [],
+      attempts: [],
+      providerTurns,
+      checkpoints: [],
+      turnItems,
+      nextAfterRun: turnRows.length > limit ? (pageTurns.at(-1)?.cursor ?? null) : null,
+    };
+  }
+
+  const runRows = yield* sql<{ readonly payload_json: string; readonly ordinal: number }>`
+    SELECT payload_json, ordinal FROM orchestration_v2_projection_runs
+    WHERE thread_id = ${threadId} AND ordinal > ${after}
+    ORDER BY ordinal ASC LIMIT ${limit + 1}`;
+  const pageRuns = runRows.slice(0, limit);
+  const runs = pageRuns.map((r) => parse(r.payload_json));
+  const runIds = ids(runs.map((r) => r.id));
+  const attempts = (yield* sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_run_attempts
+    WHERE thread_id = ${threadId} AND run_id IN (SELECT value FROM json_each(${runIds}))
+    ORDER BY run_id, attempt_ordinal`).map((r) => parse(r.payload_json));
+  const providerTurns = (yield* sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_provider_turns
+    WHERE thread_id = ${threadId}
+      AND run_attempt_id IN (SELECT value FROM json_each(${ids(attempts.map((a) => a.id))}))
+    ORDER BY provider_thread_id ASC, ordinal ASC`).map((r) => parse(r.payload_json));
+  const checkpoints = (yield* sql<{ readonly payload_json: string }>`
+    SELECT payload_json FROM orchestration_v2_projection_checkpoints
+    WHERE thread_id = ${threadId} AND run_id IN (SELECT value FROM json_each(${runIds}))
+    ORDER BY scope_id ASC, ordinal_within_scope ASC`).map((r) =>
+    slimCheckpoint(parse(r.payload_json)),
+  );
+  const turnItems =
+    (yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
+    WHERE run_id IN (SELECT value FROM json_each(${runIds})) AND thread_id = ${threadId}
+    ORDER BY ordinal ASC, turn_item_id ASC`).map(slimItem);
+  // A run's own message filed under another run (or none), as the full projection would show it.
+  const shown = new Set(turnItems.map((i) => i.messageId).filter((m) => m !== undefined));
+  const missing = runs
+    .map((r) => r.userMessageId)
+    .filter((m) => typeof m === "string" && !shown.has(m));
+  if (missing.length > 0) {
+    const extra =
+      yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${threadId} AND type = 'user_message'
+        AND json_extract(payload_json, '$.messageId') IN (SELECT value FROM json_each(${ids(missing)}))
+      ORDER BY ordinal ASC, turn_item_id ASC`;
+    turnItems.push(...extra.map(slimItem));
+  }
+  return {
+    ...(yield* threadRecords(sql, threadId)),
     thread: parse(threadRows[0].payload_json),
     runs,
     attempts,
     providerTurns,
-    providerThreads,
-    providerSessions,
     checkpoints,
-    subagents: subagents.map((s) => ({ childThreadId: s.childThreadId })),
     turnItems,
-    nextAfterRun: more ? (pageRuns.at(-1)?.ordinal ?? null) : null,
+    nextAfterRun: runRows.length > limit ? (pageRuns.at(-1)?.ordinal ?? null) : null,
   };
 });
 
