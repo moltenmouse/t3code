@@ -15,7 +15,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { linkedChildLineage } from "./linkedChild.ts";
+import { linkedChildLineage, sharesParentCheckout } from "./linkedChild.ts";
 
 const project = ProjectId.make("project:linked-child");
 
@@ -173,4 +173,28 @@ it.layer(layerTest)("thread.create with parentThreadId (Aiva P37)", (it) => {
       });
     }),
   );
+});
+
+describe("sharesParentCheckout", () => {
+  const parent = {
+    worktreePath: "/w/parent",
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: ThreadId.make("p") },
+    deletedAt: null,
+  };
+  it("is the parent's own checkout, a trailing slash aside", () => {
+    assert.isTrue(sharesParentCheckout("/w/parent", parent));
+    assert.isTrue(sharesParentCheckout("/w/parent/", parent));
+  });
+  it("isn't another checkout, no checkout, or a parent without one or gone", () => {
+    assert.isFalse(sharesParentCheckout("/w/other", parent));
+    assert.isFalse(sharesParentCheckout(null, parent));
+    assert.isFalse(sharesParentCheckout("/w/parent", { ...parent, worktreePath: null }));
+    assert.isFalse(
+      sharesParentCheckout("/w/parent", {
+        ...parent,
+        deletedAt: "2026-12-01T00:00:00.000Z" as never,
+      }),
+    );
+    assert.isFalse(sharesParentCheckout("/w/parent", null));
+  });
 });

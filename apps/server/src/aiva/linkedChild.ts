@@ -37,3 +37,25 @@ export const linkedChildLineage = (
     },
   };
 };
+
+export type CheckoutThread = Pick<
+  OrchestrationV2AppThread,
+  "worktreePath" | "lineage" | "deletedAt"
+>;
+
+/**
+ * P37: whether a thread works in its parent's own checkout (a sub-session made "Shared", or an agent's
+ * `isolation: shared` child). Such a checkout is already set up, and may hold the parent's uncommitted
+ * edits, so the project's setup script must not run there again.
+ */
+export const sharesParentCheckout = (
+  worktreePath: string | null,
+  parent: CheckoutThread | null,
+): boolean =>
+  worktreePath !== null &&
+  parent !== null &&
+  parent.deletedAt === null &&
+  parent.worktreePath !== null &&
+  normalizedPath(parent.worktreePath) === normalizedPath(worktreePath);
+
+const normalizedPath = (path: string) => path.replace(/[\\/]+$/, "");
