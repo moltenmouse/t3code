@@ -216,6 +216,7 @@ import {
   stoppedSinceLastStart,
 } from "../aiva/queueHolds.ts";
 import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
+import { linkedChildLineage } from "../aiva/linkedChild.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -3823,6 +3824,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
+    // Aiva P37: a linked child of an existing thread (aiva/linkedChild.ts).
+    const linked =
+      command.parentThreadId === undefined
+        ? undefined
+        : linkedChildLineage(
+            yield* projectionStore.getThread(command.parentThreadId).pipe(
+              Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+              ),
+            ),
+            command.projectId,
+          );
+    if (linked !== undefined && "refused" in linked) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: linked.refused,
+      });
+    }
+
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     // P20: a moved session's age, parent and recent history.
@@ -3855,7 +3877,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
-      lineage: {
+      // P37 (linkedChild.ts): a sub-session a person made; else P20's moved session's parent.
+      lineage: linked?.lineage ?? {
         parentThreadId: aivaParent?.id ?? null,
         relationshipToParent: null,
         rootThreadId: aivaParent?.lineage.rootThreadId ?? command.threadId,

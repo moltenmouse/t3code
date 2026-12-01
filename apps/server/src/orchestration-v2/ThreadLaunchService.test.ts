@@ -1110,6 +1110,32 @@ it.effect("records the checkout's branch on a root launch that names none", () =
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("launches a sub-session of a thread a person names (Aiva P37)", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const parent = yield* launches.launch(
+      launchInput({ command: "command:launch:p37-parent", thread: "thread:launch:p37-parent" }),
+    );
+    const child = yield* launches.launch({
+      ...launchInput({
+        command: "command:launch:p37-child",
+        thread: "thread:launch:p37-child",
+        message: "Look into the flaky test",
+      }),
+      parentThreadId: parent.threadId,
+    });
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { thread } = yield* threads.getThreadProjection(child.threadId);
+    assert.deepEqual(thread.lineage, {
+      parentThreadId: parent.threadId,
+      relationshipToParent: "subagent",
+      rootThreadId: parent.threadId,
+    });
+    assert.equal(child.projection.runs.length, 1);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect("launches a worktree request for Scratch at the root, in its own folder", () => {
   const harness = scratchHarness();
   return Effect.gen(function* () {
