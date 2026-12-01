@@ -58,6 +58,7 @@ import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { recordAivaWorktree } from "../aiva/worktrees.ts";
+import { sharesParentCheckout } from "../aiva/linkedChild.ts";
 
 export type ThreadLaunchWorkspaceStrategy =
   | { readonly type: "root"; readonly branch?: string | undefined }
@@ -108,6 +109,8 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  /** Aiva P37: a sub-session of this thread, made by a person (aiva/linkedChild.ts). */
+  readonly parentThreadId?: ThreadId;
 }
 
 type PreparationInput = Pick<
@@ -428,6 +431,20 @@ const make = Effect.gen(function* () {
         conflictingBranch,
       });
   });
+
+  // Aiva P37: whether `threadId` works in its parent's own checkout (sharesParentCheckout); false when
+  // either thread can't be read.
+  const aivaInParentCheckout = (threadId: ThreadId, worktreePath: string) =>
+    threads.getThreadRecords(threadId, []).pipe(
+      Effect.flatMap(({ thread }) =>
+        thread.lineage.parentThreadId === null
+          ? Effect.succeed(false)
+          : threads
+              .getThreadRecords(thread.lineage.parentThreadId, [])
+              .pipe(Effect.map(({ thread: parent }) => sharesParentCheckout(worktreePath, parent))),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
 
   const prepareInBackground = Effect.fn("ThreadLaunchService.prepareInBackground")(function* (
     input: PreparationInput,
@@ -792,9 +809,12 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
+      // Aiva P37: a sub-session in its parent's own checkout doesn't set it up again (aiva/linkedChild.ts).
+      const inParentCheckout =
+        worktreePath !== null && (yield* aivaInParentCheckout(threadId, worktreePath));
       yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
-        worktreePath === null
+        worktreePath === null || inParentCheckout
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1161,6 +1181,9 @@ const make = Effect.gen(function* () {
                 ...(input.delegatedFrom === undefined
                   ? {}
                   : { delegatedFrom: input.delegatedFrom }),
+                ...(input.parentThreadId === undefined
+                  ? {}
+                  : { parentThreadId: input.parentThreadId }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
               });

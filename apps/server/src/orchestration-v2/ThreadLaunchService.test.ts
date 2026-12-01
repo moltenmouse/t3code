@@ -1110,6 +1110,130 @@ it.effect("records the checkout's branch on a root launch that names none", () =
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect("launches a sub-session of a thread a person names (Aiva P37)", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const parent = yield* launches.launch(
+      launchInput({ command: "command:launch:p37-parent", thread: "thread:launch:p37-parent" }),
+    );
+    const child = yield* launches.launch({
+      ...launchInput({
+        command: "command:launch:p37-child",
+        thread: "thread:launch:p37-child",
+        message: "Look into the flaky test",
+      }),
+      parentThreadId: parent.threadId,
+    });
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { thread } = yield* threads.getThreadProjection(child.threadId);
+    assert.deepEqual(thread.lineage, {
+      parentThreadId: parent.threadId,
+      relationshipToParent: "subagent",
+      rootThreadId: parent.threadId,
+    });
+    assert.equal(child.projection.runs.length, 1);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("holds a sub-session's first message until its slow worktree exists (Aiva P37)", () => {
+  const harness = makeHarness({
+    createWorktree: (input) =>
+      Effect.gen(function* () {
+        yield* Deferred.succeed(worktreeStarted, undefined);
+        yield* Deferred.await(allowWorktree);
+        return {
+          worktree: { path: "/repo-worktrees/child", refName: input.newRefName, headSha: "abc" },
+        } as never;
+      }),
+  });
+  const worktreeStarted = Deferred.makeUnsafe<void>();
+  const allowWorktree = Deferred.makeUnsafe<void>();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const parent = yield* launches.launch(
+      launchInput({
+        command: "command:launch:p37-slow-parent",
+        thread: "thread:launch:p37-slow-parent",
+      }),
+    );
+    const child = yield* launches.launch({
+      ...launchInput({
+        command: "command:launch:p37-slow-child",
+        thread: "thread:launch:p37-slow-child",
+        message: "Edit the header",
+        workspace: { type: "worktree", baseRef: "main", branch: "p37-slow" },
+      }),
+      parentThreadId: parent.threadId,
+    });
+    // The launch answered while the worktree is still being made: the turn waits, bound to no checkout.
+    yield* Deferred.await(worktreeStarted);
+    const waiting = yield* threads.getThreadProjection(child.threadId);
+    assert.equal(waiting.thread.worktreePath, null);
+    assert.equal(waiting.runs[0]?.status, "preparing");
+    yield* Deferred.succeed(allowWorktree, undefined);
+    const ready = yield* preparationSettled(child.threadId);
+    assert.equal(ready.thread.worktreePath, "/repo-worktrees/child");
+    assert.equal(ready.runs[0]?.status, "starting");
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect(
+  "doesn't rerun setup in the parent's checkout for a Shared sub-session (Aiva P37)",
+  () => {
+    const harness = makeHarness({
+      runSetup: () => Effect.succeed({ status: "no-script" as const }),
+    });
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const shared = {
+        type: "existing_worktree" as const,
+        worktreePath: "/repo-worktrees/parent",
+        branch: "p37-parent",
+      };
+      const parent = yield* launches.launch(
+        launchInput({
+          command: "command:launch:p37-setup-parent",
+          thread: "thread:launch:p37-setup-parent",
+          message: "Start",
+          workspace: shared,
+        }),
+      );
+      yield* preparationSettled(parent.threadId);
+      const setupFor = () => harness.runSetup.mock.calls.map((call) => call[0]?.threadId);
+      assert.deepEqual(setupFor(), [parent.threadId], "the parent's own checkout is set up once");
+
+      const child = yield* launches.launch({
+        ...launchInput({
+          command: "command:launch:p37-setup-child",
+          thread: "thread:launch:p37-setup-child",
+          message: "Help",
+          workspace: shared,
+        }),
+        parentThreadId: parent.threadId,
+      });
+      const ready = yield* preparationSettled(child.threadId);
+      assert.equal(ready.thread.worktreePath, "/repo-worktrees/parent");
+      assert.equal(ready.runs[0]?.status, "starting");
+      assert.deepEqual(setupFor(), [parent.threadId], "not again for the child sharing it");
+
+      // A sub-session in another existing checkout is set up as any thread is.
+      const elsewhere = yield* launches.launch({
+        ...launchInput({
+          command: "command:launch:p37-setup-elsewhere",
+          thread: "thread:launch:p37-setup-elsewhere",
+          message: "Help",
+          workspace: { type: "existing_worktree", worktreePath: "/repo-worktrees/other" },
+        }),
+        parentThreadId: parent.threadId,
+      });
+      yield* preparationSettled(elsewhere.threadId);
+      assert.deepEqual(setupFor(), [parent.threadId, elsewhere.threadId]);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect("launches a worktree request for Scratch at the root, in its own folder", () => {
   const harness = scratchHarness();
   return Effect.gen(function* () {
