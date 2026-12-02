@@ -50,6 +50,8 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   /** Conversational sessions only; helpers and probes leave the system prompt untouched. */
   readonly sessionSystemPromptAppend?: string;
   readonly authMethod?: AntigravityAuthMethod;
+  /** Aiva P38: the thread's `aiva.json` env, added to the agent process's environment. */
+  readonly threadEnvironment?: Readonly<Record<string, string>>;
 }
 
 function parseAntigravityVersion(version: string | null | undefined) {

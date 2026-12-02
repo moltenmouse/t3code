@@ -222,6 +222,13 @@ export function cursorMcpServers(
         Authorization: session.authorizationHeader,
       },
     },
+    // Aiva P38: the host's own servers for this thread.
+    ...Object.fromEntries(
+      (session.extraHttpServers ?? []).map((server) => [
+        server.name,
+        { type: "http" as const, url: server.url, headers: { ...server.headers } },
+      ]),
+    ),
   };
 }
 

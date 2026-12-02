@@ -276,7 +276,11 @@ export const AntigravityDriver: ProviderDriver<
           installation: executable,
           profile,
           cwd: input.cwd,
-          baseEnv: processEnvironment,
+          // aiva P38: the thread's aiva.json env; Antigravity's own keys (TMPDIR) still win.
+          baseEnv:
+            input.threadEnvironment === undefined
+              ? processEnvironment
+              : { ...processEnvironment, ...input.threadEnvironment },
           auth,
           runtimeTempDirectory,
         }),

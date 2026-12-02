@@ -6,7 +6,11 @@ import * as NodePath from "node:path";
 import { afterAll, describe, expect, it } from "vite-plus/test";
 
 import { aivaSettingsPath, loadAivaSettings, parseAivaSettings } from "./settings.ts";
-import { aivaClaudeQueryOptions, aivaCodexThreadParams } from "./threadConfig.ts";
+import {
+  aivaClaudeQueryOptions,
+  aivaCodexThreadParams,
+  aivaMcpSessionExtras,
+} from "./threadConfig.ts";
 
 const SECRET = "s".repeat(40);
 const settings = parseAivaSettings({
@@ -189,6 +193,49 @@ describe("t3 MCP templates", () => {
       withT3,
     );
     expect(none.mcpServers).toBeUndefined();
+  });
+});
+
+describe("aivaMcpSessionExtras (P38)", () => {
+  const t3Mcp = { endpoint: "http://t3/mcp", authorizationHeader: "Bearer A" };
+
+  it("fills in the servers and env per thread for ACP agents and Cursor", () => {
+    const withAll = parseAivaSettings({
+      mcpServers: {
+        aiva: {
+          url: "http://127.0.0.1:7433/mcp/{threadId}",
+          headers: {
+            Authorization: "Bearer {threadToken}",
+            "X-T3-Mcp-Url": "{t3McpUrl}",
+            "X-T3-Mcp-Authorization": "{t3McpAuthorization}",
+          },
+        },
+      },
+      threadEnv: { AIVA_SESSION_TMPDIR: "/s/{threadId}" },
+      threadTokenSecret: SECRET,
+    });
+    expect(aivaMcpSessionExtras("t:1", t3Mcp, withAll)).toEqual({
+      extraHttpServers: [
+        {
+          name: "aiva",
+          url: "http://127.0.0.1:7433/mcp/t%3A1",
+          headers: {
+            Authorization: `Bearer ${token("t:1")}`,
+            "X-T3-Mcp-Url": "http://t3/mcp",
+            "X-T3-Mcp-Authorization": "Bearer A",
+          },
+        },
+      ],
+      extraEnvironment: { AIVA_SESSION_TMPDIR: "/s/t:1" },
+    });
+  });
+
+  it("adds nothing without settings, and leaves out a server needing a missing token", () => {
+    expect(aivaMcpSessionExtras("t1", t3Mcp, null)).toEqual({});
+    const noSecret = parseAivaSettings({
+      mcpServers: { aiva: { url: "http://x/{threadId}", headers: { A: "{threadToken}" } } },
+    });
+    expect(aivaMcpSessionExtras("t1", t3Mcp, noSecret)).toEqual({});
   });
 });
 

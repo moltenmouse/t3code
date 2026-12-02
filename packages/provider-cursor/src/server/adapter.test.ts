@@ -2083,6 +2083,43 @@ describe("CursorAdapterV2", () => {
     assert.notInclude(logged, "secret-cursor-mcp-token");
   });
 
+  it("adds the host's own MCP servers for the thread beside T3's (Aiva P38)", () => {
+    const mcpSession = {
+      environmentId: EnvironmentId.make("environment-cursor-mcp"),
+      threadId: ThreadId.make("thread-cursor-aiva"),
+      providerSessionId: "mcp-session-cursor",
+      providerInstanceId: ProviderInstanceId.make("cursor"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer t3-token",
+      browserToolsAvailable: true,
+      extraHttpServers: [
+        {
+          name: "aiva",
+          url: "http://127.0.0.1:7433/mcp/thread-cursor-aiva",
+          headers: {
+            Authorization: "Bearer aiva-token",
+            "X-T3-Mcp-Authorization": "Bearer t3-token",
+          },
+        },
+      ],
+    };
+    assert.deepEqual(cursorMcpServers(mcpSession), {
+      "t3-code": {
+        type: "http",
+        url: "http://127.0.0.1:43123/mcp",
+        headers: { Authorization: "Bearer t3-token" },
+      },
+      aiva: {
+        type: "http",
+        url: "http://127.0.0.1:7433/mcp/thread-cursor-aiva",
+        headers: {
+          Authorization: "Bearer aiva-token",
+          "X-T3-Mcp-Authorization": "Bearer t3-token",
+        },
+      },
+    });
+  });
+
   it.effect.skipIf(!symlinksSupported)(
     "starts mcp.json servers that use Cursor's workspace variables",
     () =>

@@ -205,6 +205,11 @@ export interface AcpAdapterV2RuntimeInput {
   readonly acpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
+  /**
+   * Aiva P38: the host's per-thread environment alone (also in `processEnvironment`), for
+   * runtimes that build their own environment and take only what the host adds.
+   */
+  readonly threadEnvironment?: Readonly<Record<string, string>>;
   readonly resumeSessionId?: string;
   readonly interruptPromptOnCancel?: boolean;
   readonly clientCapabilities: EffectAcpSchema.InitializeRequest["clientCapabilities"];
@@ -893,6 +898,7 @@ interface AcpMcpContext {
   readonly acpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly processEnvironment?: NodeJS.ProcessEnv;
+  readonly threadEnvironment?: Readonly<Record<string, string>>;
   readonly endpoint?: string;
   readonly authorization?: string;
 }
@@ -907,6 +913,16 @@ function acpMcpContext(
     return { servers: [], acpServers: [], httpServers: [] };
   }
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
+  // Aiva P38: the host's own servers are HTTP only, so they go wherever HTTP does.
+  const extraServers: Array<EffectAcpSchema.McpServer> =
+    mcpOverHttp === true
+      ? (session.extraHttpServers ?? []).map((server) => ({
+          type: "http" as const,
+          name: server.name,
+          url: server.url,
+          headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })),
+        }))
+      : [];
   return {
     servers: [
       {
@@ -920,7 +936,7 @@ function acpMcpContext(
         ],
       },
     ],
-    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
+    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }, ...extraServers],
     httpServers:
       mcpOverHttp === true
         ? [
@@ -935,11 +951,16 @@ function acpMcpContext(
                   : []),
               ],
             },
+            ...extraServers,
           ]
         : [],
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
+    ...(session.extraEnvironment === undefined
+      ? {}
+      : { threadEnvironment: session.extraEnvironment }),
     processEnvironment: {
+      ...session.extraEnvironment,
       // The thread id every process the agent starts inherits, so a tool run
       // from its shell can find its T3 thread. Claude and Codex sessions set
       // the same variable (PortScanner.AGENT_THREAD_ENV; a string literal here
@@ -2502,6 +2523,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(mcpContext.processEnvironment === undefined
               ? {}
               : { processEnvironment: mcpContext.processEnvironment }),
+            ...(mcpContext.threadEnvironment === undefined
+              ? {}
+              : { threadEnvironment: mcpContext.threadEnvironment }),
             ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
             interruptPromptOnCancel: flavor.interruptPromptOnCancel ?? false,
             clientCapabilities: {
