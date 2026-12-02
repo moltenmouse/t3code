@@ -12,6 +12,7 @@ import {
   type ServerProvider,
   type SettingsSecretSlot,
   withSettingsSecrets,
+  providerUsageAccessAllowed,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -378,7 +379,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const childScope = yield* Scope.fork(parentScope);
-  let usageAccess = entry.usageAccess === "allowed";
+  let usageAccess = providerUsageAccessAllowed(entry.usageAccess);
 
   const createResult = yield* driver
     .create({
@@ -428,7 +429,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   );
   const setLiveEntry = (next: ProviderInstanceConfig) => {
     setPresentation(next);
-    usageAccess = next.usageAccess === "allowed";
+    usageAccess = providerUsageAccessAllowed(next.usageAccess);
   };
   return {
     kind: "live" as const,

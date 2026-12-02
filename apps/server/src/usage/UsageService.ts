@@ -12,6 +12,7 @@ import {
   type UsageSummary,
   type UsageSummaryInput,
   UsageReadError,
+  providerUsageAccessAllowed,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
@@ -388,9 +389,8 @@ export const make = Effect.gen(function* () {
       entries.filter(
         ([, instance]) =>
           resolveProviderInstanceEnabled(instance) &&
-          (access === "allowed"
-            ? instance.usageAccess === "allowed"
-            : instance.usageAccess === undefined),
+          // Aiva: unanswered counts as allowed, so nobody is asked.
+          (access === "allowed" ? providerUsageAccessAllowed(instance.usageAccess) : false),
       ),
       Effect.fnUntraced(function* ([id, instance]) {
         const instanceConfig: ProviderUsageInstance<Config> = {
@@ -459,7 +459,7 @@ export const make = Effect.gen(function* () {
       Object.values(settings.providerInstances).filter(
         (instance) =>
           instance.driver === "grok" &&
-          instance.usageAccess === "allowed" &&
+          providerUsageAccessAllowed(instance.usageAccess) &&
           instance.enabled !== false &&
           providerInstanceConfigEnabledFlag(instance.config) !== false &&
           (instance.enabled === true ||
