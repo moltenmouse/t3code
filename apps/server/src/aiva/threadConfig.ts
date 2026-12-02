@@ -220,3 +220,32 @@ export function aivaClaudeQueryOptions<O extends ClaudeQueryOptionsFields>(
     ...aivaOAuthTokenOption(env),
   };
 }
+
+/** P38: what `aivaMcpSessionExtras` adds to a thread's MCP session. */
+export interface AivaMcpSessionExtras {
+  readonly extraHttpServers?: ReadonlyArray<ResolvedServer>;
+  readonly extraEnvironment?: Readonly<Record<string, string>>;
+}
+
+/**
+ * P38: the thread's `aiva.json` MCP servers and env, for providers that take their servers from
+ * the thread's t3 MCP session (ACP agents such as Antigravity, and Cursor) rather than building
+ * their own config as Claude and Codex do above. Header templates get the thread's own t3
+ * endpoint and credential, as theirs do.
+ */
+export function aivaMcpSessionExtras(
+  threadId: string,
+  t3Mcp: { readonly endpoint: string; readonly authorizationHeader: string },
+  settings: AivaSettings | null = loadAivaSettings(),
+): AivaMcpSessionExtras {
+  if (settings === null) return {};
+  const servers = resolvedServers(settings, threadId, {
+    t3McpUrl: t3Mcp.endpoint,
+    t3McpAuthorization: t3Mcp.authorizationHeader,
+  });
+  const env = resolvedEnv(settings, threadId);
+  return {
+    ...(servers.length === 0 ? {} : { extraHttpServers: servers }),
+    ...(Object.keys(env).length === 0 ? {} : { extraEnvironment: env }),
+  };
+}
