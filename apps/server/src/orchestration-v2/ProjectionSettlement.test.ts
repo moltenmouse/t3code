@@ -459,9 +459,12 @@ it.effect("sql: the user-authored message time ignores a scheduled task's delive
       const projected = ProjectionStore.threadShellFromProjection(
         yield* store.getThreadProjection(threadId),
       );
-      return [candidate, shell, projected].map((row) =>
-        DateTime.formatIso(row!.latestUserAuthoredMessageAt!),
-      );
+      // Settlement reads it as the latest resuming message.
+      return [
+        candidate!.latestResumingMessageAt!,
+        shell!.latestUserAuthoredMessageAt!,
+        projected.latestUserAuthoredMessageAt!,
+      ].map((at) => DateTime.formatIso(at));
     });
     const written = DateTime.subtract(now, { hours: 2 });
     yield* message("written", written, false);

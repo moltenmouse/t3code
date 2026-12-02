@@ -332,8 +332,6 @@ const boxToolkitLayer = (thread: BoxThread) => {
     getRunCount: (threadId) =>
       projectionOf(threadId).pipe(Effect.map((projection) => projection.runs.length)),
     getThreadRecords: (threadId) => projectionOf(threadId),
-    getRunCount: (threadId) =>
-      projectionOf(threadId).pipe(Effect.map((projection) => projection.runs.length)),
     waitForThread: (input) =>
       Effect.gen(function* () {
         yield* Ref.update(thread.waitedFor, (seen) => [...seen, input.runId]);

@@ -604,7 +604,6 @@ export interface ProjectionStoreV2Shape {
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
-  readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
@@ -3011,7 +3010,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               // Aiva P16: adapters send whole rows that may not carry the reset boundary; keep the stored one.
               const needsStoredRow =
                 event.payload.aivaContextResetAfterRunOrdinal === undefined ||
-                (event.payload.pendingBackgroundTasks ?? []).some((task) => task.runId === undefined);
+                (event.payload.pendingBackgroundTasks ?? []).some(
+                  (task) => task.runId === undefined,
+                );
               const existingRows = needsStoredRow
                 ? yield* sql<PayloadRow>`
                     SELECT payload_json
@@ -4378,7 +4379,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     ORDER BY ordinal ASC`
               }
           `
-                : sql<PayloadRow>`
+              : sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_runs
             WHERE thread_id = ${threadId}
               AND (status IN ('queued','preparing','starting','running','waiting')

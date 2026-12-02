@@ -330,7 +330,14 @@ it.effect("reads a fork whose source thread is gone as its own rows (Aiva P35, A
     );
     const records = yield* store.getThreadRecords(forkId, ["runs"]);
     assert.equal(records.thread.id, forkId);
-  }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(layerReaderDatabase)))),
+  }).pipe(
+    Effect.provide(
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provideMerge(layerReaderDatabase),
+      ),
+    ),
+  ),
 );
 
 it.effect("routes full projection reads to readers and retains uncommitted writer state", () =>
@@ -775,7 +782,7 @@ it.effect("idle compaction filters keep the latest run, live work and the newest
     );
     // aiva P34: the thread's latest runs and any status match, without reading the rest.
     const latest = yield* store.getThreadRecords(threadId, ["runs"], {
-      latestRunCount: 2,
+      latestRunLimit: 2,
       runStatuses: ["rolled_back"],
     });
     assert.deepEqual(
@@ -5126,7 +5133,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* setOldRunStatus("completed");
       // aiva P34: the newest user message the timeline shows, however far back.
       assert.deepEqual(yield* projectionStore.getLatestUserTurnItemId(threadId), {
-        turnItemId: "turn-item:bounded-sql-history:1000",
+        turnItemId: TurnItemId.make("turn-item:bounded-sql-history:1000"),
         complete: true,
       });
       const setNewestRunStatus = (status: "rolled_back" | "completed") => sql`
@@ -5135,7 +5142,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         WHERE run_id = 'run:bounded-sql-history:1000'`;
       yield* setNewestRunStatus("rolled_back");
       assert.deepEqual(yield* projectionStore.getLatestUserTurnItemId(threadId), {
-        turnItemId: "turn-item:bounded-sql-history:1",
+        turnItemId: TurnItemId.make("turn-item:bounded-sql-history:1"),
         complete: true,
       });
       yield* setNewestRunStatus("completed");

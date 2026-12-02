@@ -2897,7 +2897,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         codexInput: [],
                         runtimePolicy,
                         modelSelection: settings.modelSelection as ModelSelection,
-                        omitServiceTier: adapterOptions.resolveRuntime !== undefined,
+                        subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
                         ...(configuredReasoningSummary === undefined
                           ? {}
                           : { configuredReasoningSummary }),

@@ -974,7 +974,7 @@ const make = Effect.gen(function* () {
         branch = worktree.refName;
         createdWorktreePath = worktreePath;
         createdBranch = branch;
-        yield* Effect.sync(() => recordAivaWorktree(threadId, worktree.worktree.path));
+        yield* Effect.sync(() => recordAivaWorktree(threadId, worktree.path));
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,
@@ -1709,7 +1709,7 @@ const make = Effect.gen(function* () {
           // removed (two hours with aiva.json); the message still names its run.
           if (runId === null && messageWasAlreadyAccepted) {
             const accepted = yield* threads
-              .getThreadRecords(threadId, ["messages"], { messageIds: [messageId] })
+              .getThreadRecords(threadId, ["messages"], { messageIds: [initialMessage.messageId] })
               .pipe(Effect.mapError(mapError(input, "dispatch-message", threadId)));
             runId = accepted.messages[0]?.runId ?? null;
           }

@@ -4509,13 +4509,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
-        ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
-        // P37 (linkedChild.ts): a sub-session a person made; else P20's moved session's parent.
-        lineage: linked?.lineage ?? {
-          parentThreadId: aivaParent?.id ?? null,
-          relationshipToParent: null,
-          rootThreadId: aivaParent?.lineage.rootThreadId ?? command.threadId,
-          ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
+      ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
+      // P37 (linkedChild.ts): a sub-session a person made; else P20's moved session's parent.
+      lineage: linked?.lineage ?? {
+        parentThreadId: aivaParent?.id ?? null,
+        relationshipToParent: null,
+        rootThreadId: aivaParent?.lineage.rootThreadId ?? command.threadId,
+        ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
       },
       forkedFrom: null,
       createdAt,
@@ -9167,8 +9167,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         // aiva P19/P23: a queued message or deferred steer that picked no model runs on whatever
-        // the thread is on when its turn comes (upstream #40373 marks queued ones; P23 also marks
-        // a steer that waits as a queued run, so a sub-session keeps a person's later pick).
+        // the thread is on when its turn comes (upstream marks queued ones; P23 also marks a steer
+        // that waits as a queued run, so a sub-session keeps a person's later pick).
         ...(followsThreadSelection ||
         (command.modelSelection === undefined &&
           queuedRunStop === undefined &&

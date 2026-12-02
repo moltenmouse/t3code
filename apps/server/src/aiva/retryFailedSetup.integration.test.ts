@@ -5,6 +5,9 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
@@ -200,6 +203,15 @@ it.effect.each<{ readonly sender: "app" | "parent"; readonly aiva: boolean }>([
           IdAllocator.layer,
           WorktreeSetupTracker.layer,
           ProviderRegistryMock.layer(),
+          Layer.mock(CheckpointStore.CheckpointStore)({
+            isGitRepository: () => Effect.succeed(true),
+          }),
+          Layer.mock(TaskFolders.TaskFolders)({ plan: () => Effect.succeed(null) }),
+          ProjectionStore.layer.pipe(
+            Layer.provide(layerDatabase),
+            Layer.provide(NodeCrypto.layerDigest),
+          ),
+          NodeServices.layer,
           Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
           Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
           Layer.mock(TextGeneration.TextGeneration)({
@@ -406,7 +418,7 @@ it.effect.each<{ readonly sender: "app" | "parent"; readonly aiva: boolean }>([
             createdBy: "user" as const,
             creationSource: "web" as const,
           };
-          yield* ThreadMessageIntake.dispatchCommand(command).pipe(
+          yield* ThreadMessageIntake.dispatchCommand(command, { managesProviders: true }).pipe(
             Effect.tap((result) => aivaRetryHeldDispatch({ threads, launches }, command, result)),
           );
           return messageId;

@@ -1083,7 +1083,6 @@ function threadDetail(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "runtimeRequests">,
   runCount: number,
   itemCount: number,
-  runCount: number,
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   firstPage: boolean,
@@ -3811,7 +3810,6 @@ const make = Effect.gen(function* () {
         target,
         runCount,
         timeline.totalItems,
-        runCount,
         shell,
         yield* Clock.currentTimeMillis,
         input.afterPosition === undefined &&

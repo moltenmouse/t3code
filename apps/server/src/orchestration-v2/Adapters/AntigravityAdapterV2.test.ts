@@ -52,6 +52,8 @@ import { normalizeAntigravitySessionUpdate } from "../../provider/acp/Antigravit
 import { ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE } from "../../provider/antigravityAuthSupport.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { fillThreadTemplate, parseAivaSettings } from "../../aiva/settings.ts";
+import { aivaMcpSessionExtras } from "../../aiva/threadConfig.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -5442,5 +5444,117 @@ describe("AntigravityAdapterV2 failed edits", () => {
       assert.equal(item?.status, "failed");
       assert.equal(item?.type === "file_change" ? item.diffStr : undefined, error);
     }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 aiva.json MCP servers (aiva P38)", () => {
+  it.effect("puts aiva.json's servers, filled in for the thread, in session/new", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const logs = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-aiva-" });
+      const requestLog = path.join(logs, "requests.ndjson");
+      const instanceId = ProviderInstanceId.make("antigravity-aiva-mcp-test");
+      const threadId = ThreadId.make("thread:antigravity-aiva");
+      const t3Mcp = {
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer t3-thread-token",
+      };
+      // What the Aiva sidecar writes (sidecar/src/agents.rs), with a test secret.
+      const settings = parseAivaSettings({
+        mcpServers: {
+          aiva: {
+            url: "http://127.0.0.1:7433/mcp/{threadId}",
+            headers: {
+              Authorization: "Bearer {threadToken}",
+              "X-T3-Mcp-Url": "{t3McpUrl}",
+              "X-T3-Mcp-Authorization": "{t3McpAuthorization}",
+            },
+          },
+        },
+        threadEnv: { AIVA_SESSION_TMPDIR: "/scratch/{threadId}" },
+        threadTokenSecret: "s".repeat(40),
+      });
+      // As ProviderSessionManager stores a thread's MCP session.
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment-antigravity-aiva"),
+        threadId,
+        providerSessionId: "mcp-session-antigravity-aiva",
+        providerInstanceId: instanceId,
+        browserToolsAvailable: false,
+        ...t3Mcp,
+        ...aivaMcpSessionExtras(threadId, t3Mcp, settings),
+      });
+      const threadEnvironments: Array<unknown> = [];
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        makeRuntime: (input) => {
+          threadEnvironments.push(input.processEnvironment?.AIVA_SESSION_TMPDIR);
+          const { processEnvironment: _processEnvironment, ...runtimeInput } = input;
+          return makeAntigravityAcpRuntime({
+            ...runtimeInput,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: {
+                T3_ACP_ANTIGRAVITY: "1",
+                T3_ACP_MCP_HTTP: "1",
+                T3_ACP_REQUEST_LOG_PATH: requestLog,
+              },
+            },
+          }).pipe(Effect.provideService(SecureRandom.SecureRandom, crypto));
+        },
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-aiva"),
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+      const sessionNew = (yield* fileSystem.readFileString(requestLog))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { method?: string; params?: { mcpServers?: unknown } })
+        .find((request) => request.method === "session/new");
+      const threadToken = fillThreadTemplate(settings, threadId, "{threadToken}");
+      assert.deepEqual(sessionNew?.params?.mcpServers, [
+        {
+          type: "http",
+          name: "t3-code",
+          url: t3Mcp.endpoint,
+          headers: [{ name: "Authorization", value: t3Mcp.authorizationHeader }],
+        },
+        {
+          type: "http",
+          name: "aiva",
+          url: "http://127.0.0.1:7433/mcp/thread%3Aantigravity-aiva",
+          headers: [
+            { name: "Authorization", value: `Bearer ${threadToken}` },
+            { name: "X-T3-Mcp-Url", value: t3Mcp.endpoint },
+            { name: "X-T3-Mcp-Authorization", value: t3Mcp.authorizationHeader },
+          ],
+        },
+      ]);
+      // The driver adds the thread's environment to the agent's (Antigravity keeps its own TMPDIR).
+      assert.deepEqual(threadEnvironments, ["/scratch/thread:antigravity-aiva"]);
+    }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 });
