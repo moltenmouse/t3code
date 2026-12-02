@@ -135,6 +135,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
+    readonly initialUsageLimits?: ServerProviderUsageLimits;
   } = {},
 ) {
   const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse, ProbeError>();
@@ -150,6 +151,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
+      ...(options.initialUsageLimits ? { initialUsageLimits: options.initialUsageLimits } : {}),
       probe: Ref.update(probeCalls, (count) => count + 1).pipe(
         Effect.andThen(Ref.get(probe)),
         Effect.flatten,
@@ -714,6 +716,75 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         );
         yield* harness.provider.snapshot.refresh;
         expect((yield* unsupported)?.usageLimits?.windows).toEqual([]);
+      }),
+  );
+
+  it.effect("keeps the reading saved before a restart through a failed first read (aiva P39)", () =>
+    Effect.gen(function* () {
+      const saved: ServerProviderUsageLimits = {
+        checkedAt: "2026-10-09T11:00:00.000Z",
+        windows: [
+          { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 60 },
+        ],
+      };
+      // The CLI's token expired while t3 was down: the first read after the restart fails.
+      const harness = yield* makeHarness({
+        initialUsageLimits: saved,
+        probeUsage: Effect.succeed({
+          checkedAt: "2026-10-09T12:00:00.000Z",
+          windows: [],
+          unavailable: { reason: "probeFailed" },
+        }),
+      });
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(saved);
+      const checks = yield* Ref.make(0);
+      const failedReadApplied = yield* Deferred.make<void>();
+      yield* Ref.set(
+        harness.probe,
+        Ref.updateAndGet(checks, (count) => count + 1).pipe(
+          Effect.tap((count) =>
+            count === 2 ? Deferred.succeed(failedReadApplied, undefined) : Effect.void,
+          ),
+          Effect.as(initializeResult),
+        ),
+      );
+      yield* harness.provider.snapshot.refresh;
+      yield* Deferred.await(failedReadApplied);
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(saved);
+    }),
+  );
+
+  it.effect(
+    "a session start reads limits again once the last reading is a minute old (aiva P39)",
+    () =>
+      Effect.gen(function* () {
+        // The CLI renews its sign-in when a session starts: a reading from before then is read again.
+        const reading = (checkedAt: string): ServerProviderUsageLimits => ({
+          checkedAt,
+          windows: [
+            { id: "gemini-weekly", kind: "weekly", label: "Gemini · Weekly", usedPercent: 10 },
+          ],
+        });
+        const reads = yield* Ref.make(0);
+        const read = yield* Deferred.make<void>();
+        const probeUsage = Ref.update(reads, (count) => count + 1).pipe(
+          Effect.andThen(Deferred.succeed(read, undefined)),
+          Effect.as(reading("1970-01-01T00:00:00.000Z")),
+        );
+        const fresh = yield* makeHarness({
+          initialUsageLimits: reading("1970-01-01T00:00:00.000Z"),
+          probeUsage,
+        });
+        yield* fresh.provider.onSessionStarted(started, "/workspace");
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+        expect(yield* Ref.get(reads)).toBe(0);
+        const aged = yield* makeHarness({
+          initialUsageLimits: reading("1969-12-31T23:58:00.000Z"),
+          probeUsage,
+        });
+        yield* aged.provider.onSessionStarted(started, "/workspace");
+        yield* Deferred.await(read);
+        expect(yield* Ref.get(reads)).toBe(1);
       }),
   );
 

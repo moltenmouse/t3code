@@ -167,7 +167,15 @@ interface AntigravityProviderOptions {
   readonly clearUsage?: Effect.Effect<void>;
   readonly maintenanceCapabilities?: ProviderMaintenanceCapabilities;
   readonly auth?: { readonly type: string; readonly label: string };
+  /** aiva P39: the last good reading saved before a restart, kept until a read replaces it. */
+  readonly initialUsageLimits?: ServerProviderUsageLimits;
 }
+
+/**
+ * aiva P39: how old a reading may be before a session start reads limits again. The CLI renews its sign-in when a
+ * session starts, so that start is when an expired reading can be replaced; a fresh one is left alone.
+ */
+const USAGE_REREAD_AFTER_SESSION_MS = 60_000;
 
 export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(function* (
   settings: AntigravitySettings,
@@ -207,6 +215,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     supportsConversationRollback: false,
     supportsTextGeneration: false,
     workspaceSnapshots: [],
+    ...(options.initialUsageLimits && !options.initialUsageLimits.unavailable
+      ? { usageLimits: options.initialUsageLimits }
+      : {}),
   } satisfies ServerProviderDraft;
   const metadata = yield* SubscriptionRef.make<AntigravityProviderState>({
     draft: initialDraft,
@@ -413,7 +424,17 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         },
       } satisfies AntigravityProviderState;
     });
-    if (!before.draft.usageLimits || before.draft.usageLimits.unavailable) yield* refreshUsage();
+    // aiva P39: also after the session start renewed the CLI's sign-in, once the last reading is a minute old.
+    const readAt = before.draft.usageLimits
+      ? Date.parse(before.draft.usageLimits.checkedAt)
+      : Number.NaN;
+    if (
+      !before.draft.usageLimits ||
+      before.draft.usageLimits.unavailable ||
+      !(DateTime.toEpochMillis(yield* DateTime.now) - readAt < USAGE_REREAD_AFTER_SESSION_MS)
+    ) {
+      yield* refreshUsage();
+    }
   });
 
   const onConfigOptionsUpdated = Effect.fn("AntigravityProvider.onConfigOptionsUpdated")(function* (
