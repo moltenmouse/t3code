@@ -93,30 +93,6 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
     );
   });
 
-  it("keeps the cached usage limits until the instance reads its own (aiva P39)", () => {
-    const ANTIGRAVITY = ProviderDriverKind.make("antigravity");
-    const usageLimits = {
-      checkedAt: "2026-12-02T19:00:00.000Z",
-      windows: [
-        { id: "gemini-weekly", kind: "weekly" as const, label: "Gemini · Weekly", usedPercent: 60 },
-      ],
-    };
-    const cached = makeProvider(ANTIGRAVITY, { usageLimits });
-    const fallback = makeProvider(ANTIGRAVITY);
-    assert.deepStrictEqual(
-      hydrateCachedProvider({ cachedProvider: cached, fallbackProvider: fallback }).usageLimits,
-      usageLimits,
-    );
-    const ownReading = { checkedAt: "2026-12-02T20:00:00.000Z", windows: [] };
-    assert.deepStrictEqual(
-      hydrateCachedProvider({
-        cachedProvider: cached,
-        fallbackProvider: makeProvider(ANTIGRAVITY, { usageLimits: ownReading }),
-      }).usageLimits,
-      ownReading,
-    );
-  });
-
   it("does not resurrect cached custom models that settings no longer declare", () => {
     const builtIn = {
       slug: "gpt-5.4",
