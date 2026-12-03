@@ -50,7 +50,7 @@ const REPLACEABLE_SHARED_RUNTIME_ENTRIES = new Set([
 /** aiva P24: the entries a shadow home keeps for itself, never shared. */
 export function isCodexShadowHomeOwnEntry(name: string): boolean {
   return (
-    PRIVATE_ENTRY_NAMES.has(name) ||
+    isPrivateEntryName(name) ||
     SHADOW_LOCAL_ENTRY_NAMES.has(name) ||
     REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(name)
   );

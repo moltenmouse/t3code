@@ -110,6 +110,33 @@ describe("aivaConflictStamp", () => {
 it.layer(NodeServices.layer)(
   "a Codex shadow home with real files where links belong (P24)",
   (it) => {
+    // AIV-672 review: upstream keeps a catalogue per originator (models_cache.<originator>.json) private to each
+    // home, as models_cache.json; P24 must neither share it nor archive it as a conflict at every start.
+    it.effect.skipIf(!symlinksSupported)(
+      "leaves a shadow home's own per-originator model catalogue alone, start after start",
+      () =>
+        Effect.gen(function* () {
+          const { shared, shadow } = homes();
+          const own = NodePath.join(shadow, "models_cache.t3code_desktop.json");
+          write(own, '{"models":["account-2"]}\n');
+          write(
+            NodePath.join(shared, "models_cache.t3code_desktop.json"),
+            '{"models":["shared"]}\n',
+          );
+
+          yield* setUp(shared, shadow);
+          yield* setUp(shared, shadow);
+
+          expect(NodeFS.lstatSync(own).isSymbolicLink()).toBe(false);
+          expect(NodeFS.readFileSync(own, "utf8")).toBe('{"models":["account-2"]}\n');
+          expect(
+            NodeFS.readFileSync(NodePath.join(shared, "models_cache.t3code_desktop.json"), "utf8"),
+          ).toBe('{"models":["shared"]}\n');
+          expect(archivesIn(shadow, "models_cache.t3code_desktop.json")).toEqual([]);
+          expect(archivesIn(shared, "models_cache.t3code_desktop.json")).toEqual([]);
+        }),
+    );
+
     it.effect.skipIf(!symlinksSupported)(
       "moves entries the shared home lacks into it, a database with its WAL, and links them",
       () =>
