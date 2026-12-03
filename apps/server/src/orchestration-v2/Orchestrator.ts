@@ -249,6 +249,7 @@ import {
   stoppedSinceLastStart,
 } from "../aiva/queueHolds.ts";
 import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
+import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 import { linkedChildLineage } from "../aiva/linkedChild.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -2982,6 +2983,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : undefined;
       const activeProviderThread = dispatchProviderThread(projection, queuedMessage, freshContext);
       const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
+      // aiva P16: a handoff to another provider carries nothing from before a context reset.
+      const handoffBoundary = aivaHandoffBoundary(contextBoundary, projection);
       // A run queued before a fresh run started is bound to the conversation that run left behind.
       const followsLatestContext =
         !freshContext &&
@@ -3157,13 +3160,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.filter(
               (run) =>
                 isHandoffSourceRun(run) &&
-                run.ordinal >= contextBoundary &&
+                run.ordinal >= handoffBoundary &&
                 run.ordinal > (targetLastCompletedRun?.ordinal ?? 0) &&
                 run.ordinal <= latestHandoffRun.ordinal,
             );
       const needsFullContext = deliveryProviderThread.nativeThreadRef === null;
       const legacyImportItems =
-        projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
+        projection.thread.historyOrigin === "v1_import" && handoffBoundary === 0
           ? yield* readHandoffItems(threadId, [null])
           : [];
       const handoffStrategy = needsFullContext
@@ -3222,7 +3225,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runs: projection.runs,
                 strategy: handoffStrategy,
                 items: [
-                  ...(needsFullContext && contextBoundary === 0
+                  ...(needsFullContext && handoffBoundary === 0
                     ? yield* readInheritedItems(projection.thread)
                     : []),
                   ...(needsFullContext && latestCompletedRun !== undefined
@@ -7665,7 +7668,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           type: "provider_handoff",
         }),
       );
-      const contextBoundary = contextBoundaryOrdinal(input.projection);
+      // aiva P16: a handoff to another provider carries nothing from before a context reset.
+      const contextBoundary = aivaHandoffBoundary(
+        contextBoundaryOrdinal(input.projection),
+        input.projection,
+      );
       restartHandoff = yield* contextHandoffService
         .prepareProviderHandoff({
           threadId: input.command.threadId,
@@ -9391,10 +9398,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const ordinal = nextRunOrdinal(projection);
     const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
     const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
+    // aiva P16: a handoff to another provider carries nothing from before a context reset.
+    const handoffBoundary = aivaHandoffBoundary(contextBoundary, projection);
     const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
     const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
     const legacyImportItems =
-      projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
+      projection.thread.historyOrigin === "v1_import" && handoffBoundary === 0
         ? yield* readHandoffItems(command.threadId, [null])
         : [];
     const isProviderSwitch =
@@ -10128,7 +10137,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : projection.runs.filter(
             (run) =>
               isHandoffSourceRun(run) &&
-              run.ordinal >= contextBoundary &&
+              run.ordinal >= handoffBoundary &&
               run.ordinal >
                 (requiresFullProviderSwitchContext ? 0 : (targetLastCompletedRun?.ordinal ?? 0)) &&
               run.ordinal <= latestHandoffRun.ordinal,
@@ -10141,7 +10150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerSwitchCoveredRuns.length === 0
         ? []
         : [
-            ...(providerSwitchNeedsFullContext && contextBoundary === 0
+            ...(providerSwitchNeedsFullContext && handoffBoundary === 0
               ? yield* readInheritedItems(projection.thread)
               : []),
             ...(latestCompletedRun !== undefined && providerSwitchNeedsFullContext

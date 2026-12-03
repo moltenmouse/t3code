@@ -33,8 +33,9 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 
-const driver = ProviderDriverKind.make("codex");
-const instanceId = ProviderInstanceId.make("codex-reset-test");
+const defaultDriver = ProviderDriverKind.make("codex");
+const defaultInstanceId = ProviderInstanceId.make("codex-reset-test");
+const instanceId = defaultInstanceId;
 const selection = { instanceId, model: "reset-model" } satisfies ModelSelection;
 
 interface Calls {
@@ -47,7 +48,11 @@ interface Calls {
 }
 
 /** Each ensureThread is a new native conversation; a turn whose text is "hold" keeps running. */
-function adapter(calls: Ref.Ref<Calls>): ProviderAdapter.ProviderAdapterV2["Service"] {
+function adapter(
+  calls: Ref.Ref<Calls>,
+  instanceId: ProviderInstanceId = defaultInstanceId,
+  driver: ProviderDriverKind = defaultDriver,
+): ProviderAdapter.ProviderAdapterV2["Service"] {
   return {
     instanceId,
     driver,
@@ -556,6 +561,105 @@ it.live(
             ProviderReplayHarness.layerWithRegistry(
               { name: "aiva-context-reset-scheduled" },
               ProviderAdapterRegistry.layerSingle(adapter(calls)),
+            ),
+          ),
+        );
+      }),
+    ),
+);
+
+// AIV-672 review: upstream's handoff to another provider covers runs from its own fresh-start boundary. A reset
+// is a boundary too: the first message on an instance the thread never used must not carry what came before it.
+it.live(
+  "a switch to another provider after a reset hands over only the conversation since the reset",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("aiva-context-reset-switch");
+        const threadId = ThreadId.make("thread:aiva-context-reset-switch");
+        const otherInstanceId = ProviderInstanceId.make("other-reset-test");
+        const otherDriver = ProviderDriverKind.make("claudeAgent");
+        const empty: Calls = { sessions: 0, closed: 0, ensured: [], resumed: [], cwds: [] };
+        const calls = yield* Ref.make<Calls>(empty);
+        const otherCalls = yield* Ref.make<Calls>(empty);
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const completed = Effect.gen(function* () {
+            return yield* eventSink
+              .stream({ threadId, afterSequence: yield* eventSink.latestSequence({ threadId }) })
+              .pipe(
+                Stream.map((stored) => stored.event),
+                Stream.filter(
+                  (event) => event.type === "run.updated" && event.payload.status === "completed",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped,
+              );
+          });
+          let n = 0;
+          const send = (text: string, modelSelection: ModelSelection) =>
+            Effect.gen(function* () {
+              const done = yield* completed;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`command:reset-switch:send:${++n}`),
+                threadId,
+                messageId: MessageId.make(`message:reset-switch:${n}`),
+                text,
+                attachments: [],
+                modelSelection,
+                dispatchMode: { type: "start_immediately" },
+              });
+              yield* Fiber.join(done);
+              yield* worker.drain();
+            });
+
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make("command:reset-switch:create"),
+            threadId,
+            projectId: ProjectId.make("project:reset-switch"),
+            title: "Reset then switch",
+            modelSelection: selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "feature/reset-switch",
+            worktreePath: cwd,
+          });
+          yield* send("first: remember the word banana", selection);
+          yield* orchestrator.dispatch({
+            type: "thread.context.reset",
+            commandId: CommandId.make("command:reset-switch:reset"),
+            threadId,
+          });
+          yield* worker.drain();
+          yield* send("second: remember the word kiwi", selection);
+          yield* send("third, on the other provider", {
+            instanceId: otherInstanceId,
+            model: "other-model",
+          });
+
+          const other = yield* Ref.get(otherCalls);
+          const prompt = other.texts?.at(-1) ?? "";
+          assert.include(prompt, "third, on the other provider");
+          assert.include(prompt, "kiwi", "the conversation since the reset is handed over");
+          assert.notInclude(prompt, "banana", "nothing from before the reset is");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "aiva-context-reset-switch" },
+              ProviderAdapterRegistry.layerFromAdapters([
+                adapter(calls),
+                adapter(otherCalls, otherInstanceId, otherDriver),
+              ]),
             ),
           ),
         );
