@@ -2,7 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import { openCodeMcpServers, openCodeSessionEnvironment } from "./aivaMcp.ts";
 
-describe("Aiva P41: OpenCode gets the host's own MCP servers", () => {
+describe("Aiva P42: OpenCode gets the host's own MCP servers", () => {
   const aiva = {
     name: "aiva",
     url: "http://127.0.0.1:7000/mcp",

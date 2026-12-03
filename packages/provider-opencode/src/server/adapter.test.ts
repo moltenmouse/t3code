@@ -216,7 +216,7 @@ function trackProviderTurns(
   return { events, awaitTurns, awaitLatestTurn };
 }
 
-/** What each harness asked OpenCode's server to start with (Aiva P41). */
+/** What each harness asked OpenCode's server to start with (Aiva P42). */
 const connectInputs: Array<{ readonly environment?: NodeJS.ProcessEnv }> = [];
 
 const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(function* (
@@ -1009,7 +1009,7 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
-  it.effect("adds the host's own MCP servers and thread environment (Aiva P41)", () =>
+  it.effect("adds the host's own MCP servers and thread environment (Aiva P42)", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread-opencode-aiva-mcp");
       const sessions = yield* McpProviderSessions.McpProviderSessions;

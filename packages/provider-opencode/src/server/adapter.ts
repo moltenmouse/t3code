@@ -1102,7 +1102,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           ...(settingsSecretLiteral(options.settings.serverPassword)
             ? { serverPassword: settingsSecretLiteral(options.settings.serverPassword) }
             : {}),
-          // Aiva P41: the host's environment for this thread, on the server T3 starts for it.
+          // Aiva P42: the host's environment for this thread, on the server T3 starts for it.
           environment: openCodeSessionEnvironment(options.environment, mcpSession),
         });
         const broken = brokenVersionDetail({

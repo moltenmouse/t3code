@@ -4228,7 +4228,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const mcpSession =
         appThreadId === null ? undefined : yield* mcpSessions.read(ThreadId.make(appThreadId));
       const tools = mcpSession?.tools;
-      // Aiva P41: the host's own servers (`aiva.json`) are allowed like the user's.
+      // Aiva P42: the host's own servers (`aiva.json`) are allowed like the user's.
       const servers = openCodeMcpServers(mcpSession);
       const prefix =
         appThreadId === null || servers.length === 0
@@ -4612,7 +4612,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     ) {
       // Unlike T3's own endpoint, the user's servers do not depend on reaching
       // T3, so an external OpenCode server gets them too.
-      // Aiva P41: the host's own servers (`aiva.json`) are registered like the user's.
+      // Aiva P42: the host's own servers (`aiva.json`) are registered like the user's.
       const servers = openCodeMcpServers(mcpSession);
       if (servers.length === 0 && state.userMcp.length === 0) return;
       const prefix = yield* userMcpPrefixFor(threadId);

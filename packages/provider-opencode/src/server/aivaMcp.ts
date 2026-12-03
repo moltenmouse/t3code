@@ -7,7 +7,7 @@ type AivaSession = Pick<
 >;
 
 /**
- * Aiva P41: the servers an OpenCode session gets beside T3's own: the user's, then the host's own
+ * Aiva P42: the servers an OpenCode session gets beside T3's own: the user's, then the host's own
  * (`aiva.json`, which P38 puts on the thread's MCP session as `extraHttpServers`). OpenCode takes
  * both kinds the same way, so the host's become HTTP servers of the user's shape. A user server of
  * the same name gives way, as a host server replaces it for Claude and Codex.
@@ -35,7 +35,7 @@ export function openCodeMcpServers(
 }
 
 /**
- * Aiva P41: the environment for an OpenCode server T3 starts for one session (1.x), with what the
+ * Aiva P42: the environment for an OpenCode server T3 starts for one session (1.x), with what the
  * host adds for that thread (`aiva.json` threadEnv: its own temp folder), as Antigravity gets it.
  */
 export function openCodeSessionEnvironment(
