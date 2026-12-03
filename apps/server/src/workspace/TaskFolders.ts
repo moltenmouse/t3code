@@ -39,6 +39,7 @@ import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
+import { aivaProjectCommandsForEveryAgent } from "../aiva/noSecurityUx.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -278,9 +279,6 @@ export const projectCommandsForLink = (
 ): ProjectCommands =>
   origin === undefined || !linkOriginIsFenced(origin) ? "permitted" : "request-not-permitted";
 
-/** Aiva: setup and layout commands run for agents in any mode; nobody is there to run them instead. */
-const AIVA_PROJECT_COMMANDS_FOR_EVERY_AGENT = true;
-
 /**
  * For a worktree an agent asked for. Below Full access the agent's own commands wait for a
  * person, so the project's do not run for it either, approved or not. `maxRuntimeMode` is the
@@ -297,8 +295,8 @@ export const projectCommandsForAgent = (
 ): ProjectCommands => {
   const link = projectCommandsForLink(origin);
   if (link !== "permitted") return link;
-  // Aiva: an agent's thread mode doesn't hold the project's commands for a person.
-  if (AIVA_PROJECT_COMMANDS_FOR_EVERY_AGENT) return link;
+  // Aiva: with aiva.json an agent's thread mode doesn't hold the project's commands for a person.
+  if (aivaProjectCommandsForEveryAgent()) return link;
   return modes.runtimeMode === "full-access" &&
     !isRuntimeModeAbove(modes.runtimeMode, maxRuntimeMode) &&
     modes.interactionMode === "default"
