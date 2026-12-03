@@ -1259,6 +1259,31 @@ function acpMcpContext(
           headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })),
         }))
       : [];
+  // Aiva P40: an agent that advertises neither ACP nor HTTP MCP gets the stdio list, from which
+  // HTTP entries are dropped. Antigravity's agy 1.5 advertises neither, so the host's servers
+  // reach it, and every stdio-only agent, through T3's own stdio bridge, as `t3-code` does.
+  const bridgedExtraServers: Array<EffectAcpSchema.McpServer> = (
+    session.extraHttpServers ?? []
+  ).map((server) => {
+    const isAuthorization = (name: string) => name.toLowerCase() === "authorization";
+    const authorization = Object.entries(server.headers).find(([name]) => isAuthorization(name));
+    const headers = Object.fromEntries(
+      Object.entries(server.headers).filter(([name]) => !isAuthorization(name)),
+    );
+    return {
+      name: server.name,
+      command: self.command,
+      args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
+      env: [
+        { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+        { name: "T3_ACP_MCP_ENDPOINT", value: server.url },
+        { name: "T3_ACP_MCP_AUTHORIZATION", value: authorization?.[1] ?? "" },
+        ...(Object.keys(headers).length === 0
+          ? []
+          : [{ name: "T3_ACP_MCP_HEADERS", value: JSON.stringify(headers) }]),
+      ],
+    };
+  });
   return {
     servers: [
       {
@@ -1275,6 +1300,7 @@ function acpMcpContext(
         ],
       },
       ...userServers,
+      ...bridgedExtraServers,
     ],
     acpServers: [
       { type: "acp", name: "t3-code", serverId: "t3-code" },

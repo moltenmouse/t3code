@@ -7,7 +7,12 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { vi } from "vite-plus/test";
 
-import { mcpToolSession, runAcpMcpCliFastPath, runAcpMcpStdioBridge } from "./AcpMcpStdioBridge.ts";
+import {
+  mcpToolSession,
+  parseBridgeHeaders,
+  runAcpMcpCliFastPath,
+  runAcpMcpStdioBridge,
+} from "./AcpMcpStdioBridge.ts";
 
 function makeHarness(
   responder: (request: Request) => Promise<Response> | Response,
@@ -544,6 +549,52 @@ describe("AcpMcpStdioBridge", () => {
       yield* bridge;
       expect(seenHeaders).toEqual(["deferred-proxy"]);
       expect(written).toHaveLength(1);
+    }),
+  );
+
+  // Aiva P40: aiva.json's server reaches stdio-only ACP agents (agy 1.5) through this bridge.
+  it.effect("sends a host server's own headers beside its authorization (aiva P40)", () =>
+    Effect.gen(function* () {
+      const seen: Array<Record<string, string | null>> = [];
+      const input = new NodeStream.PassThrough();
+      const bridge = runAcpMcpStdioBridge({
+        endpoint: "http://127.0.0.1:1/mcp/thread-1",
+        authorization: "Bearer thread-token",
+        headers: parseBridgeHeaders(
+          JSON.stringify({
+            "X-T3-Mcp-Url": "http://127.0.0.1:2/mcp",
+            "X-T3-Mcp-Authorization": "Bearer t3-token",
+            ignored: 7,
+          }),
+        ),
+        input,
+        output: { write: () => true },
+        fetchImplementation: async (_url, init) => {
+          const headers = new Request("http://127.0.0.1:1/mcp", init).headers;
+          seen.push({
+            authorization: headers.get("authorization"),
+            url: headers.get("x-t3-mcp-url"),
+            t3: headers.get("x-t3-mcp-authorization"),
+            ignored: headers.get("ignored"),
+            exposure: headers.get("t3-tool-exposure"),
+          });
+          return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: [] } });
+        },
+      });
+      input.end(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n`);
+      yield* bridge;
+      expect(seen).toEqual([
+        {
+          authorization: "Bearer thread-token",
+          url: "http://127.0.0.1:2/mcp",
+          t3: "Bearer t3-token",
+          ignored: null,
+          exposure: null,
+        },
+      ]);
+      expect(parseBridgeHeaders(undefined)).toBeUndefined();
+      expect(parseBridgeHeaders("not json")).toBeUndefined();
+      expect(parseBridgeHeaders("[1]")).toBeUndefined();
     }),
   );
 });
