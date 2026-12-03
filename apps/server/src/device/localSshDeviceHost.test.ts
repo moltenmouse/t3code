@@ -39,6 +39,7 @@ const spawner = ChildProcessSpawner.make((command) =>
       stderr: Stream.empty,
       all: Stream.empty,
       exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+      exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
       isRunning: Effect.succeed(false),
       kill: () => Effect.void,
       stdin: Sink.drain,
@@ -83,7 +84,7 @@ it.effect("removes only self targets from a fanned-out host list", () =>
       const eas = {
         kind: "eas" as const,
         id: "eas",
-        label: "EAS Simulator",
+        label: "Expo Simulators",
         accessToken: "",
         maxSessionMinutes: 30,
         idleMinutes: 10,

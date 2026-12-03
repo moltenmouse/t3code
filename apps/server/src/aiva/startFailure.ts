@@ -9,6 +9,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  RunAttemptId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -41,6 +42,16 @@ export function aivaFailedBeforeStart(
   );
 }
 
+/** The attempt a start error names (upstream's `ProviderTurnStartError.attemptId`), when it read the run. */
+export function failingAttemptId(error: unknown): RunAttemptId | undefined {
+  return typeof error === "object" &&
+    error !== null &&
+    "attemptId" in error &&
+    typeof error.attemptId === "string"
+    ? RunAttemptId.make(error.attemptId)
+    : undefined;
+}
+
 /** The last attempt of a provider start failed without settling its run: fail it, as upstream's
  * own start failures do, so the queue behind it moves on. */
 export const aivaFailUnstartedRun = Effect.fn("aiva.failUnstartedRun")(function* (input: {
@@ -54,8 +65,20 @@ export const aivaFailUnstartedRun = Effect.fn("aiva.failUnstartedRun")(function*
   const { threadId, runId } = input;
   const projection = yield* input.projectionStore.getTurnStartContext(threadId, runId);
   const run = projection.runs.find((candidate) => candidate.id === runId);
-  const attempt = projection.attempts.find((candidate) => candidate.id === run?.activeAttemptId);
-  const rootNode = projection.nodes.find((candidate) => candidate.id === run?.rootNodeId);
+  // The attempt that failed, as upstream's start error names it once it read the run. A steer may have
+  // committed a replacement since; that one is left to its own start.
+  const failing = failingAttemptId(input.error);
+  const current = projection.attempts.find((candidate) => candidate.id === run?.activeAttemptId);
+  const attempt =
+    failing !== undefined
+      ? current?.id === failing
+        ? current
+        : undefined
+      : // The start failed before it read the run: only an attempt no steer made, never started, is its.
+        current?.reason !== "steering_restart" && current?.status === "pending"
+        ? current
+        : undefined;
+  const rootNode = projection.nodes.find((candidate) => candidate.id === attempt?.rootNodeId);
   if (run?.status !== "starting" || attempt === undefined || rootNode === undefined) return;
   const now = yield* DateTime.now;
   const item: OrchestrationV2TurnItem = {

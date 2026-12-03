@@ -80,6 +80,8 @@ function layerFor(state: GitState, window?: Duration.Duration) {
         repositoryRoot: () => Effect.succeed("/repo"),
         invalidateLocalStatus: () => Effect.void,
         headPath: () => Effect.succeed(null),
+        readRefSnapshot: () => Effect.succeed(null),
+        readStatusRefreshRefs: () => Effect.succeed(null),
       }),
     ),
   );

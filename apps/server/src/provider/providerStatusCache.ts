@@ -31,7 +31,6 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "codex",
   "claudeAgent",
   "cursor",
-  "grok",
   "opencode",
   "antigravity",
   "fx",
@@ -87,11 +86,6 @@ export const hydrateCachedProvider = (input: {
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
-    // aiva P39: the last limits read, until the instance reads them again. A sign-in that has to renew first
-    // (Antigravity's CLI token) would otherwise show none after a restart.
-    ...(input.cachedProvider.usageLimits && !input.fallbackProvider.usageLimits
-      ? { usageLimits: input.cachedProvider.usageLimits }
-      : {}),
   };
 
   return input.cachedProvider.message

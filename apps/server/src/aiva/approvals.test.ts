@@ -105,6 +105,10 @@ const askOnce = (runtimeMode: "full-access" | "approval-required", tag: string) 
               readMcpResource: () => Effect.die("unexpected MCP resource read"),
               callMcpTool: () => Effect.die("unexpected MCP tool call"),
               listPermissionRules: Effect.die("unexpected permission rules read"),
+              renameSession: () => Effect.void,
+              mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
+              mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
+              reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
               stopTask: () => Effect.void,
               interrupt: Effect.void,
               close: Effect.void,
@@ -275,7 +279,11 @@ describe("full access approves Claude's permission requests (P9)", () => {
         });
         const result = yield* Fiber.join(decision);
         assert.equal(result?.behavior, "deny");
-        assert.equal(result?.behavior === "deny" ? result.message : "", "Don't push from here.");
+        // Upstream words the decline around the person's reason.
+        assert.equal(
+          result?.behavior === "deny" ? result.message : "",
+          "The user declined this tool call and said:\nDon't push from here.",
+        );
       }),
     ).pipe(Effect.provide(layers));
   });
