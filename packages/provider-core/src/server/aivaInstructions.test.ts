@@ -3,8 +3,12 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   AIVA_SENTENCE_REWRITES,
   AIVA_SENTENCES_KEPT,
+  AIVA_TOOL_FAMILIES,
   aivaDisabledTools,
+  aivaHidden,
   aivaOrchestrationSections,
+  aivaToolSection,
+  aivaWithoutHiddenNames,
 } from "./aivaInstructions.ts";
 import { T3_CODE_ORCHESTRATION_SECTIONS } from "./orchestrationInstructions.ts";
 
@@ -102,6 +106,68 @@ describe("aivaOrchestrationSections", () => {
       "- `t3_thread_send_attachments` here",
       "- `t3_thread_sender` here",
     ]);
+  });
+});
+
+// P41: what the Aiva sidecar hides of t3's app-only tools.
+const APP_ONLY = [
+  "html_preview",
+  ...AIVA_TOOL_FAMILIES["preview_*"]!,
+  "t3_preview_list",
+  "t3_preview_close",
+  ...AIVA_TOOL_FAMILIES["device_*"]!,
+];
+
+describe("app-only tools (P41)", () => {
+  const visuals = (hidden: ReadonlyArray<string>) => {
+    const text = aivaOrchestrationSections(T3_CODE_ORCHESTRATION_SECTIONS, hidden).join("\n\n");
+    return text.slice(text.indexOf("### Visuals and preview"));
+  };
+
+  it("keeps html_render's guidance and drops the preview tools' from t3's real text", () => {
+    const text = visuals([...HIDDEN, ...APP_ONLY]);
+    expect(text).toBe(`### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.`);
+  });
+
+  it("leaves the visuals text as t3 wrote it while html_preview is shown", () => {
+    const upstream = visuals([]);
+    expect(visuals(HIDDEN)).toBe(upstream);
+    expect(upstream).toContain("`html_preview`, then `html_render`");
+    // Hiding only the browser keeps the html_preview sentence word for word.
+    expect(visuals(AIVA_TOOL_FAMILIES["preview_*"]!)).toContain(
+      "pass an HTML file path or inline HTML to `html_preview`, then `html_render`.",
+    );
+  });
+
+  it("counts a family as hidden only when all of its tools are", () => {
+    const preview = AIVA_TOOL_FAMILIES["preview_*"]!;
+    expect(aivaHidden("preview_*", preview)).toBe(true);
+    expect(aivaHidden("preview_*", preview.slice(1))).toBe(false);
+    expect(aivaHidden("html_preview", ["html_preview"])).toBe(true);
+    expect(aivaHidden("html_render", ["html_preview"])).toBe(false);
+    const sections = [
+      "- Never use `preview_*` unasked. Use them when asked.\n- Keep `schedule_task`.",
+    ];
+    expect(aivaOrchestrationSections(sections, preview.slice(1))).toEqual(sections);
+    expect(aivaOrchestrationSections(sections, preview)).toEqual(["- Keep `schedule_task`."]);
+  });
+
+  it("drops a family's own section once the family is hidden", () => {
+    expect(aivaToolSection("## Browser", "preview_*", APP_ONLY)).toBe("");
+    expect(aivaToolSection("## Devices", "device_*", APP_ONLY)).toBe("");
+    expect(aivaToolSection("## Devices", "device_*", ["device_list"])).toBe("## Devices");
+    expect(aivaToolSection("## Browser", "preview_*", [])).toBe("## Browser");
+  });
+
+  it("lists only tools that are still there", () => {
+    const text =
+      "optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, pull requests, `schedule_task`, `request_secret`, etc.";
+    expect(aivaWithoutHiddenNames(text, [...HIDDEN, ...APP_ONLY])).toBe(
+      "optional tools like `html_render`, `t3_thread_*`, pull requests, `schedule_task`, `request_secret`, etc.",
+    );
+    expect(aivaWithoutHiddenNames(text, [])).toBe(text);
   });
 });
 
