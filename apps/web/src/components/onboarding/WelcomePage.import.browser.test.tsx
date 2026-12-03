@@ -390,6 +390,9 @@ it("reads no agent history until Find my projects is pressed, which can also all
   await using _screen = await mountWelcome({ findProjects: false });
   expect(pageText()).toContain("Bring in your projects");
   expect(state.scan).not.toHaveBeenCalled();
+  // Aiva: no question about reading the agents' usage and sign-in.
+  expect(pageText()).not.toContain("usage stats");
+  expect(document.querySelector('[role="checkbox"]')).toBeNull();
 
   await click("Find my projects");
   expect(state.scan).toHaveBeenCalledWith({ environmentId: primaryId });

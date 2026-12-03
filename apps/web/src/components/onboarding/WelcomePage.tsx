@@ -836,11 +836,11 @@ function FindProjectsSection({
     useImportSourcesLabel(environmentId);
   const { providers, serverConfig } = useWelcomeAgents(environmentId);
   const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
-  const [includeUsage, setIncludeUsage] = useState(true);
-  const usageCheckboxId = `welcome-usage-access-${environmentId}`;
+  // Aiva: no question about usage access; finding projects allows it for agents nobody answered for, as the
+  // checkbox upstream shows here did by default.
   const find = async () => {
     onFind();
-    if (!includeUsage || !serverConfig) return;
+    if (!serverConfig) return;
     const results = await Promise.all(
       (providers ?? []).flatMap((provider) => {
         if (!provider.enabled || !isImportSource(provider.driver)) return [];
@@ -882,21 +882,6 @@ function FindProjectsSection({
           <T>Find my projects</T>
         </Button>
       </div>
-      <label htmlFor={usageCheckboxId} className="flex items-center gap-3 py-1 ps-8 text-xs">
-        <RowIcon>
-          <Checkbox
-            id={usageCheckboxId}
-            checked={includeUsage}
-            disabled={disabled}
-            onCheckedChange={(checked) => setIncludeUsage(Boolean(checked))}
-          />
-        </RowIcon>
-        <span className="text-muted-foreground">
-          <T>
-            Also show my usage stats from these agents, which can read their sign-in to check limits
-          </T>
-        </span>
-      </label>
     </WelcomeSection>
   );
 }
