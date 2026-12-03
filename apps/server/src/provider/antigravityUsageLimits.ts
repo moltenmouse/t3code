@@ -22,6 +22,7 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 
+import { aivaAntigravityFamily } from "../aiva/antigravityLimitLabels.ts";
 import {
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
@@ -95,7 +96,8 @@ function antigravityUsageOutputToLimits(
       windows.push({
         id: bucket.id,
         kind: window?.kind ?? "other",
-        label: `${group.name?.trim() || "Antigravity"} · ${window?.label ?? (bucket.name?.trim() || "Quota")}`,
+        // aiva: the family Aiva's Limits cards have always shown for this bucket id.
+        label: `${aivaAntigravityFamily(bucket.id, group.name)} · ${window?.label ?? (bucket.name?.trim() || "Quota")}`,
         usedPercent: clampPercent((1 - fraction) * 100),
         ...(resetsAt ? { resetsAt } : {}),
         ...(window ? { windowDurationMins: window.mins } : {}),
