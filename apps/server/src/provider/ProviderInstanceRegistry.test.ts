@@ -880,6 +880,18 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         expect(gmailSnapshot.usageLimits?.windows[0]?.usedPercent).toBe(scenario.gmailSees);
         expect(workSnapshot.usageLimits?.windows[0]?.usedPercent).toBe(scenario.workSees);
       }
+      // AIV-672 review: upstream's limits-only refresh (after a usage limit, or limits alone) reads each login's
+      // own usage too.
+      for (let round = 0; scenario.aivaJson && round < 2; round++) {
+        yield* gmail.snapshot.refreshUsage ?? Effect.void;
+        yield* work.snapshot.refreshUsage ?? Effect.void;
+        expect((yield* gmail.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+          scenario.gmailSees,
+        );
+        expect((yield* work.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent).toBe(
+          scenario.workSees,
+        );
+      }
 
       const usageFolder = path.join(fixtures.claudeHomePath, "aiva-usage");
       expect(new Set(probeFolders)).toEqual(

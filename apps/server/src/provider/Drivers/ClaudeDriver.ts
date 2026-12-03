@@ -231,12 +231,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
 
     // The organization ID comes from Claude's sign-in file, which T3 reads only with usage access.
-    const readOrganizationId = usageAccess.pipe(
-      Effect.flatMap((allowed) =>
-        allowed ? ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath) : Effect.undefined,
-      ),
-    );
-    // P18: the probe's organization ID, from the sign-in file in the probe's own folder.
+    // P18: the one in the probe's own folder, where the probes read usage (upstream: the shared one).
     const aivaProbeOrganizationId = usageAccess.pipe(
       Effect.flatMap((allowed) =>
         allowed
@@ -358,8 +353,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       const current = yield* readCurrentSnapshot;
       const version = current?.version ?? undefined;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      // P18: usage is read in the instance's own folder, as the full probe reads it.
+      yield* Effect.sync(usageProbe.prepare);
       const probed = yield* probeClaudeCapabilities(
-        effectiveConfig,
+        usageProbe.config,
         processEnv,
         stateDir,
         "usageOnly",
@@ -372,7 +369,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         Boolean(capabilities.subscriptionType) &&
         !capabilities.apiKeySource &&
         !processEnv.CLAUDE_CODE_OAUTH_TOKEN?.trim();
-      const workspaceId = usesSavedOAuth ? yield* readOrganizationId : undefined;
+      const workspaceId = usesSavedOAuth ? yield* aivaProbeOrganizationId : undefined;
       const auth =
         capabilities.email || workspaceId
           ? {
