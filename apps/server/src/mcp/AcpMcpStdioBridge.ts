@@ -56,6 +56,8 @@ export interface AcpMcpStdioBridgeOptions {
   readonly endpoint: string;
   readonly authorization: string;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  /** Aiva P40: further headers for a host server (`aiva.json`) bridged the same way. */
+  readonly headers?: Readonly<Record<string, string>> | undefined;
   readonly input: NodeJS.ReadableStream;
   readonly output: { write(chunk: string): unknown };
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
@@ -251,9 +253,10 @@ export function runAcpMcpStdioBridge(options: AcpMcpStdioBridgeOptions): Effect.
             fetchImplementation(options.endpoint, {
               method: "POST",
               headers: {
+                ...options.headers,
                 "content-type": "application/json",
                 accept: "application/json, text/event-stream",
-                authorization: options.authorization,
+                ...(options.authorization === "" ? {} : { authorization: options.authorization }),
                 ...(options.toolExposure === undefined
                   ? {}
                   : { [MCP_TOOL_EXPOSURE_HEADER]: options.toolExposure }),
@@ -371,6 +374,24 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** Aiva P40: `T3_ACP_MCP_HEADERS`, a JSON object of string headers; anything else is ignored. */
+export function parseBridgeHeaders(
+  value: string | undefined,
+): Readonly<Record<string, string>> | undefined {
+  if (value === undefined || value === "") return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+  const entries = Object.entries(parsed).filter(
+    (entry): entry is [string, string] => typeof entry[1] === "string",
+  );
+  return entries.length === 0 ? undefined : Object.fromEntries(entries);
+}
+
 /** Avoid heavy imports on the ACP first-message path. */
 export async function runAcpMcpCliFastPath(
   command: "acp-mcp-bridge" | "acp-mcp-call",
@@ -385,11 +406,13 @@ export async function runAcpMcpCliFastPath(
   }
   if (command === "acp-mcp-bridge") {
     const toolExposure = parseMcpToolExposureMode(process.env.T3_ACP_MCP_TOOL_EXPOSURE);
+    const headers = parseBridgeHeaders(process.env.T3_ACP_MCP_HEADERS);
     await Effect.runPromise(
       runAcpMcpStdioBridge({
         endpoint,
         authorization,
         ...(toolExposure === undefined ? {} : { toolExposure }),
+        ...(headers === undefined ? {} : { headers }),
         input: process.stdin,
         output: process.stdout,
       }),
