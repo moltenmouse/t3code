@@ -5535,24 +5535,24 @@ describe("AntigravityAdapterV2 aiva.json MCP servers (aiva P38)", () => {
         .map((line) => JSON.parse(line) as { method?: string; params?: { mcpServers?: unknown } })
         .find((request) => request.method === "session/new");
       const threadToken = fillThreadTemplate(settings, threadId, "{threadToken}");
-      assert.deepEqual(sessionNew?.params?.mcpServers, [
-        {
-          type: "http",
-          name: "t3-code",
-          url: t3Mcp.endpoint,
-          headers: [{ name: "Authorization", value: t3Mcp.authorizationHeader }],
-        },
-        {
-          type: "http",
-          name: "aiva",
-          url: "http://127.0.0.1:7433/mcp/thread%3Aantigravity-aiva",
-          headers: [
-            { name: "Authorization", value: `Bearer ${threadToken}` },
-            { name: "X-T3-Mcp-Url", value: t3Mcp.endpoint },
-            { name: "X-T3-Mcp-Authorization", value: t3Mcp.authorizationHeader },
-          ],
-        },
-      ]);
+      const servers = (sessionNew?.params?.mcpServers ?? []) as ReadonlyArray<
+        Record<string, unknown>
+      >;
+      // t3's own server comes first, with whatever tool-exposure header upstream adds.
+      assert.deepEqual(
+        servers.map((server) => server.name),
+        ["t3-code", "aiva"],
+      );
+      assert.deepEqual(servers[1], {
+        type: "http",
+        name: "aiva",
+        url: "http://127.0.0.1:7433/mcp/thread%3Aantigravity-aiva",
+        headers: [
+          { name: "Authorization", value: `Bearer ${threadToken}` },
+          { name: "X-T3-Mcp-Url", value: t3Mcp.endpoint },
+          { name: "X-T3-Mcp-Authorization", value: t3Mcp.authorizationHeader },
+        ],
+      });
       // The driver adds the thread's environment to the agent's (Antigravity keeps its own TMPDIR).
       assert.deepEqual(threadEnvironments, ["/scratch/thread:antigravity-aiva"]);
     }).pipe(Effect.provide(layerSession), Effect.scoped),

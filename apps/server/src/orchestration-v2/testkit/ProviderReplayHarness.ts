@@ -65,6 +65,7 @@ import * as RunExecutionService from "../RunExecutionService.ts";
 import * as RunFinalizationService from "../RunFinalizationService.ts";
 import * as ThreadTitleRegenerationService from "../ThreadTitleRegenerationService.ts";
 import * as RuntimePolicy from "../RuntimePolicy.ts";
+import { aivaInteractionMode } from "../../aiva/noPlanMode.ts";
 import * as WorkspaceFolders from "../../workspace/WorkspaceFolders.ts";
 import * as TaskFolderStore from "../../workspace/TaskFolderStore.ts";
 import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
@@ -332,7 +333,8 @@ export function layerWithRegistry<Error>(
         resolve: (input) =>
           Effect.succeed({
             runtimeMode: input.thread.runtimeMode,
-            interactionMode: input.thread.interactionMode,
+            // Aiva P25: as production's policy (RuntimePolicy.layerFromProjectStore) resolves it.
+            interactionMode: aivaInteractionMode(input.thread.interactionMode),
             cwd: input.thread.worktreePath ?? workspace,
           }),
       };

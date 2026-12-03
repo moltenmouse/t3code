@@ -1669,7 +1669,19 @@ const make = Effect.gen(function* () {
           // A new thread's claim carries its first message. A reused thread, or a replayed
           // claim that carried none, takes it in a command of its own.
           let accepted = claimed;
-          if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
+          // aiva P34: a replayed claim whose events were pruned (two hours with aiva.json) still
+          // carried the message, which names its run; it isn't sent again.
+          const prunedClaimMessage =
+            claimed.replayed === true &&
+            !claimed.storedEvents.some((stored) => stored.event.type === "run.created")
+              ? (yield* threads
+                  .getThreadRecords(threadId, ["messages"], {
+                    messageIds: [initialMessage.messageId],
+                  })
+                  .pipe(Effect.mapError(mapError(input, "dispatch-message", threadId)))).messages[0]
+              : undefined;
+          if (prunedClaimMessage?.runId != null) messageWasAlreadyAccepted = true;
+          else if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
             const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
             const messageReceipt = yield* readReceipt(input, messageCommandId);
             messageWasAlreadyAccepted = Option.isSome(messageReceipt);

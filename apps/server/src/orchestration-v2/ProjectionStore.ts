@@ -7625,13 +7625,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const localTurnItemVisibility = Effect.fn("ProjectionStore.localTurnItemVisibility")(function* (
       threadId: ThreadId,
     ) {
-      const hidingRuns = (yield* sql<{ run_id: string; status: OrchestrationV2Run["status"] }>`
-        SELECT run_id, status FROM orchestration_v2_projection_runs
-        WHERE thread_id = ${threadId} 
-          AND (status IN ('rolled_back', 'queued')
-            OR (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL))`).map(
-        (row) => ({ id: RunId.make(row.run_id), status: row.status }),
-      );
+      // The status index reads only these runs; a cancelled run hides rows only if it never started.
+      const hidingRuns = (yield* sql<{
+        run_id: string;
+        status: OrchestrationV2Run["status"];
+        started_at: string | null;
+      }>`
+        SELECT run_id, status, json_extract(payload_json, '$.startedAt') AS started_at
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId} AND status IN ('rolled_back', 'queued', 'cancelled')`)
+        .filter((row) => row.status !== "cancelled" || row.started_at === null)
+        .map((row) => ({ id: RunId.make(row.run_id), status: row.status }));
       const superseded = (yield* sql<{ run_id: string; root_node_id: string }>`
         SELECT run_id, root_node_id FROM orchestration_v2_projection_run_attempts
         WHERE thread_id = ${threadId} AND status = 'superseded'`).map((row) => ({
@@ -7719,33 +7723,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       if (ownRowsOnly.length === 0) return null;
       const records = yield* getThreadRecords(threadId, []);
       if (inheritedRunFork(records.thread) !== null) return null;
-      // Only these runs and attempts can hide rows, and their columns are all visibility reads.
-      const [hidingRuns, superseded] = yield* Effect.all([
-        sql<{ id: RunId; status: OrchestrationV2Run["status"] }>`
-          SELECT run_id AS id, status FROM orchestration_v2_projection_runs
-          WHERE thread_id = ${threadId}
-            AND (status IN ('rolled_back', 'queued')
-              OR (status = 'cancelled' AND json_extract(payload_json, '$.startedAt') IS NULL))`,
-        sql<{ runId: RunId; rootNodeId: NodeId; status: "superseded" }>`
-          SELECT run_id AS runId, root_node_id AS rootNodeId, status
-          FROM orchestration_v2_projection_run_attempts
-          WHERE thread_id = ${threadId} AND status = 'superseded'`,
-      ]);
-      const stopRequests =
-        superseded.length === 0
-          ? []
-          : yield* sql<{ run_id: string | null }>`
-              SELECT DISTINCT run_id FROM orchestration_v2_projection_turn_items
-              WHERE thread_id = ${threadId} AND type = 'run_interrupt_request' AND status <> 'cancelled'`;
-      const isVisible = createOrchestrationV2TurnItemVisibility({
-        runs: hidingRuns,
-        attempts: superseded,
-        items: stopRequests.map((row) => ({
-          type: "run_interrupt_request" as const,
-          runId: row.run_id === null ? null : RunId.make(row.run_id),
-          nodeId: null,
-        })),
-      });
+      // aiva P34: what can hide rows, read through the status index (never every run).
+      const { hidingRuns, superseded, stopRequests, isVisible } =
+        yield* localTurnItemVisibility(threadId);
 
       // Only these runs can hide rows: every row of a rolled-back run, the queued turn of a
       // queued run or a cancelled one that never started, and the stop result of a replaced attempt.

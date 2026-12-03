@@ -204,8 +204,27 @@ it.effect.each<{
           );
         const turnStarted = (threadId: ThreadId, count: number) =>
           Effect.gen(function* () {
+            const started = () => turns.filter((entry) => entry.turn.threadId === threadId).length;
             yield* worker.drain();
-            assert.equal(turns.filter((entry) => entry.turn.threadId === threadId).length, count);
+            if (started() < count) {
+              const eventSink = yield* EventSink.EventSinkV2;
+              const after = yield* eventSink.latestSequence();
+              const starting = (projection: {
+                readonly runs: ReadonlyArray<{ readonly status: string }>;
+              }) => projection.runs.some((run) => run.status === "starting");
+              // The queue starts the next run once the last one's checkpoint commits; each later event is
+              // the time to look again.
+              if (!starting(yield* orchestrator.getThreadProjection(threadId))) {
+                yield* eventSink.stream({ afterSequence: after }).pipe(
+                  Stream.mapEffect(() => orchestrator.getThreadProjection(threadId)),
+                  Stream.filter(starting),
+                  Stream.take(1),
+                  Stream.runDrain,
+                );
+              }
+              yield* worker.drain();
+            }
+            assert.equal(started(), count);
             return turns.findLast((entry) => entry.turn.threadId === threadId)!;
           });
         const reportTurn = (entry: (typeof turns)[number], status: "running" | "completed") =>
@@ -220,7 +239,7 @@ it.effect.each<{
                   event.payload.status === "running"
                 : event.type === "run.updated" &&
                   event.payload.id === entry.turn.runId &&
-                  event.payload.status === "waiting",
+                  (event.payload.status === "waiting" || event.payload.status === "completed"),
             );
             yield* Queue.offer(entry.events, {
               type: "provider_turn.updated",

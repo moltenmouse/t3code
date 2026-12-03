@@ -279,7 +279,11 @@ describe("full access approves Claude's permission requests (P9)", () => {
         });
         const result = yield* Fiber.join(decision);
         assert.equal(result?.behavior, "deny");
-        assert.equal(result?.behavior === "deny" ? result.message : "", "Don't push from here.");
+        // Upstream words the decline around the person's reason.
+        assert.equal(
+          result?.behavior === "deny" ? result.message : "",
+          "The user declined this tool call and said:\nDon't push from here.",
+        );
       }),
     ).pipe(Effect.provide(layers));
   });

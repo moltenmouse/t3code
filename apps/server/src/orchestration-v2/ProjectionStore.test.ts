@@ -308,6 +308,8 @@ it.effect("reads a fork whose source thread is gone as its own rows (Aiva P35, A
         forkedFrom: { type: "run", threadId: parentId, runId: parent.runs[0]!.id },
       },
     });
+    // As upstream's reader-routing test: a historical fork reads its source by time, though that run is rolled back.
+    yield* sql`UPDATE orchestration_v2_projection_threads SET fork_run_ids_json = NULL WHERE thread_id = ${forkId}`;
     const before = yield* store.getThreadProjection(forkId);
     assert.isAbove(
       before.visibleTurnItems.filter((row) => row.visibility === "inherited").length,

@@ -136,12 +136,20 @@ const transcript = (
       platformOs: "linux",
     }),
     out(null, "initialized"),
-    out(
-      2,
-      "thread/start",
-      aivaCodexThreadParams(THREAD_ID, { config: CodexAdapterV2.CODEX_THREAD_CONFIG }),
-    ),
-    reply(2, {
+    out(2, "config/read", { cwd: "/workspace", includeLayers: false }),
+    reply(2, { config: {}, origins: {} }),
+    out(3, "thread/start", {
+      ...aivaCodexThreadParams(THREAD_ID, {
+        cwd: "/workspace",
+        model: "gpt-5.4",
+        config: {
+          ...CodexAdapterV2.CODEX_THREAD_CONFIG,
+          "shell_environment_policy.set.T3CODE_THREAD_ID": THREAD_ID,
+        },
+      }),
+      threadSource: "user",
+    }),
+    reply(3, {
       thread: {
         id: NATIVE_THREAD,
         sessionId: NATIVE_THREAD,
@@ -174,9 +182,11 @@ const transcript = (
       reasoningEffort: "medium",
     }),
     // A typed first turn, so the thread is known.
-    out(3, "config/read", { cwd: "/workspace", includeLayers: false }),
-    reply(3, { config: {}, origins: {} }),
-    out(4, "turn/start", {
+    out(4, "thread/name/set", { threadId: NATIVE_THREAD, name: "Voice" }),
+    reply(4, {}),
+    out(5, "config/read", { cwd: "/workspace", includeLayers: false }),
+    reply(5, { config: {}, origins: {} }),
+    out(6, "turn/start", {
       threadId: NATIVE_THREAD,
       input: [{ type: "text", text: "hello" }],
       cwd: "/workspace",
@@ -187,23 +197,23 @@ const transcript = (
       summary: "auto",
       collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
     }),
-    reply(4, { turn: turn("typed-turn", "inProgress") }),
+    reply(6, { turn: turn("typed-turn", "inProgress") }),
     notify("turn/started", { threadId: NATIVE_THREAD, turn: turn("typed-turn", "inProgress") }),
     ...agentMessage("typed-turn", "typed-answer", "Hi."),
     notify("turn/completed", { threadId: NATIVE_THREAD, turn: turn("typed-turn", "completed") }),
     // The call: the thread's settings as they are now go on first, then the call.
-    out(5, "config/read", { cwd: CALL_POLICY.cwd, includeLayers: false }),
-    reply(5, { config: {}, origins: {} }),
-    out(6, "thread/settings/update", callSettings),
-    reply(6, {}),
-    out(7, "thread/realtime/start", {
+    out(7, "config/read", { cwd: CALL_POLICY.cwd, includeLayers: false }),
+    reply(7, { config: {}, origins: {} }),
+    out(8, "thread/settings/update", callSettings),
+    reply(8, {}),
+    out(9, "thread/realtime/start", {
       threadId: NATIVE_THREAD,
       outputModality: "audio",
       version: "v3",
       includeStartupContext: true,
       transport: { type: "webrtc", sdp: "offer" },
     }),
-    reply(7, {}),
+    reply(9, {}),
     notify("thread/realtime/sdp", { threadId: NATIVE_THREAD, sdp: "answer" }),
     notify("thread/realtime/started", {
       threadId: NATIVE_THREAD,
@@ -528,26 +538,28 @@ describe("voice turns in the Codex adapter (P11)", () => {
         }),
       };
       const entries: Array<CodexReplay.CodexAppServerReplayEntry> = [
-        ...transcript({}).entries.slice(0, 5),
+        ...transcript({}).entries.slice(0, 7),
         // No turn: t3 resumes the native thread for the call, as a turn would.
-        out(3, "thread/resume", resumeParams),
-        reply(3, { thread: { id: NATIVE_THREAD, updatedAt: 1782622500 } }),
-        out(4, "thread/realtime/start", {
+        out(4, "config/read", { cwd: "/workspace", includeLayers: false }),
+        reply(4, { config: {}, origins: {} }),
+        out(5, "thread/resume", resumeParams),
+        reply(5, { thread: { id: NATIVE_THREAD, updatedAt: 1782622500 } }),
+        out(6, "thread/realtime/start", {
           threadId: NATIVE_THREAD,
           outputModality: "audio",
           version: "v3",
           includeStartupContext: true,
           transport: { type: "webrtc", sdp: "offer" },
         }),
-        reply(4, {}),
+        reply(6, {}),
         notify("thread/realtime/sdp", { threadId: NATIVE_THREAD, sdp: "answer" }),
         notify("thread/realtime/started", {
           threadId: NATIVE_THREAD,
           realtimeSessionId: null,
           version: "v3",
         }),
-        out(5, "thread/realtime/stop", { threadId: NATIVE_THREAD }),
-        reply(5, {}),
+        out(7, "thread/realtime/stop", { threadId: NATIVE_THREAD }),
+        reply(7, {}),
         notify("thread/realtime/closed", { threadId: NATIVE_THREAD, reason: "requested" }),
       ];
       return Effect.gen(function* () {

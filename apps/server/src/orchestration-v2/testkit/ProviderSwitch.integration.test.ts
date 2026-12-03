@@ -627,6 +627,9 @@ class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegi
   {},
 ) {}
 
+// Aiva's tests compare what was typed; upstream notes before it that a message came through its tools.
+const aivaTypedText = (text: string) => text.replace(/^\[T3 Code: [^\]]*\]\n\n/, "");
+
 describe("orchestration v2 provider switching", () => {
   it.live.each([
     "compact-native",
@@ -4590,7 +4593,10 @@ describe("orchestration v2 provider switching", () => {
         ],
       );
       assert.deepEqual(
-        (yield* Ref.get(capturedTurns)).map((turn) => [turn.modelSelection.instanceId, turn.text]),
+        (yield* Ref.get(capturedTurns)).map((turn) => [
+          turn.modelSelection.instanceId,
+          aivaTypedText(turn.text),
+        ]),
         [
           [limitedSelection.instanceId, "Switched accounts. Carry on."],
           [nextSelection.instanceId, "Switched accounts again."],
@@ -4800,7 +4806,7 @@ describe("orchestration v2 provider switching", () => {
           (yield* Ref.get(capturedTurns)).map((turn) => [
             turn.modelSelection.instanceId,
             turn.modelSelection.model,
-            turn.text,
+            aivaTypedText(turn.text),
           ]),
           aiva
             ? [
@@ -5043,7 +5049,7 @@ describe("orchestration v2 provider switching", () => {
         assert.deepEqual(
           (yield* Ref.get(capturedTurns)).map((turn) => [
             turn.modelSelection.instanceId,
-            turn.text,
+            aivaTypedText(turn.text),
           ]),
           [
             [usedUp.instanceId, "Start the work."],
@@ -5419,8 +5425,10 @@ describe("orchestration v2 provider switching", () => {
           } else if (blocker === "unreadable") {
             yield* Deferred.await(everyAttemptFailed);
           } else if (blocker === "prepared") {
-            // A message launched into a new worktree, with the person's queued behind it.
+            // A message launched into a new worktree, with the person's queued behind it. Upstream
+            // holds it behind the last run's checkpoint capture, which the drain commits.
             yield* waitForIdle(testThreadId);
+            yield* worker.drain();
             yield* orchestrator.dispatch({
               type: "message.dispatch",
               createdBy: "agent",
@@ -5530,7 +5538,7 @@ describe("orchestration v2 provider switching", () => {
           // a person's Stop keeps it held on Aiva too.
           assert.equal(statusOf("message:queued-behind-stale-holds:person"), "queued");
           assert.deepEqual(
-            (yield* Ref.get(capturedTurns)).map((turn) => turn.text),
+            (yield* Ref.get(capturedTurns)).map((turn) => aivaTypedText(turn.text)),
             ["The first turn"],
           );
         }

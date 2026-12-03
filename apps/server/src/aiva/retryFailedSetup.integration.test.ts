@@ -44,6 +44,7 @@ import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import { ClaudeProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -83,6 +84,9 @@ afterEach(() => {
   else process.env.T3CODE_AIVA_SETTINGS = previousSettings;
   NodeFS.rmSync(dir, { recursive: true, force: true });
 });
+
+// Upstream notes that a message came through its tools; the text the person or agent wrote follows.
+const typedText = (text: string) => text.replace(/^\[T3 Code: [^\]]*\]\n\n/, "");
 
 // aiva P27 (AIV-622): a sub-session's worktree setup failed on node-002, and the messages sent to
 // it afterwards stayed queued forever. A message now retries the setup: if it fails again the
@@ -305,7 +309,7 @@ it.effect.each<{ readonly sender: "app" | "parent"; readonly aiva: boolean }>([
                 event.payload.status === "running"
               : event.type === "run.updated" &&
                 event.payload.id === entry.turn.runId &&
-                event.payload.status === "waiting",
+                (event.payload.status === "waiting" || event.payload.status === "completed"),
           );
           yield* Queue.offer(entry.events, {
             type: "provider_turn.updated",
@@ -501,12 +505,34 @@ it.effect.each<{ readonly sender: "app" | "parent"; readonly aiva: boolean }>([
       projection = yield* threads.getThreadProjection(threadId);
       assert.equal(projection.thread.worktreePath, worktree);
       assert.deepEqual(
-        turnsOn(threadId).map((entry) => entry.turn.message.text),
+        turnsOn(threadId).map((entry) => typedText(entry.turn.message.text)),
         ["Review the UI"],
       );
+      const turnAt = Effect.fnUntraced(function* (index: number) {
+        yield* worker.drain();
+        if (turnsOn(threadId)[index] === undefined) {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const after = yield* eventSink.latestSequence();
+          const starting = (projection: {
+            readonly runs: ReadonlyArray<{ readonly status: string }>;
+          }) => projection.runs.some((run) => run.status === "starting");
+          // The queue starts the next run once the last one's checkpoint commits; each later event is
+          // the time to look again.
+          if (!starting(yield* orchestrator.getThreadProjection(threadId))) {
+            yield* eventSink.stream({ afterSequence: after }).pipe(
+              Stream.mapEffect(() => orchestrator.getThreadProjection(threadId)),
+              Stream.filter(starting),
+              Stream.take(1),
+              Stream.runDrain,
+            );
+          }
+          yield* worker.drain();
+        }
+        return turnsOn(threadId)[index]!;
+      });
       for (const index of [0, 1, 2]) {
-        yield* reportTurn(turnsOn(threadId)[index]!, "running");
-        yield* reportTurn(turnsOn(threadId)[index]!, "completed");
+        yield* reportTurn(yield* turnAt(index), "running");
+        yield* reportTurn(yield* turnAt(index), "completed");
       }
       // The failed message's error reaches the agent as history ahead of the next message.
       assert.deepEqual(
