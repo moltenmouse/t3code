@@ -1250,13 +1250,20 @@ function acpMcpContext(
   const userServers = acpUserMcpServers(session.tools?.servers ?? [], resolveCommand);
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   // Aiva P38: the host's own servers are HTTP only, so they go wherever HTTP does.
+  // Aiva P43: they get the same tool-exposure mark as `t3-code`, so a host server can declare a
+  // core set and a search-and-call pair to an agent with a tool budget (Antigravity).
   const extraServers: Array<EffectAcpSchema.McpServer> =
     mcpOverHttp === true
       ? (session.extraHttpServers ?? []).map((server) => ({
           type: "http" as const,
           name: server.name,
           url: server.url,
-          headers: Object.entries(server.headers).map(([name, value]) => ({ name, value })),
+          headers: [
+            ...Object.entries(server.headers).map(([name, value]) => ({ name, value })),
+            ...(exposure === undefined
+              ? []
+              : [{ name: McpProviderSession.MCP_TOOL_EXPOSURE_HEADER, value: exposure }]),
+          ],
         }))
       : [];
   // Aiva P40: an agent that advertises neither ACP nor HTTP MCP gets the stdio list, from which
@@ -1281,6 +1288,10 @@ function acpMcpContext(
         ...(Object.keys(headers).length === 0
           ? []
           : [{ name: "T3_ACP_MCP_HEADERS", value: JSON.stringify(headers) }]),
+        // Aiva P43: as `t3-code`'s entry below.
+        ...(bridgeToolExposure === undefined
+          ? []
+          : [{ name: "T3_ACP_MCP_TOOL_EXPOSURE", value: bridgeToolExposure }]),
       ],
     };
   });

@@ -5548,7 +5548,7 @@ const aivaSessionNew = (agentAdvertisesHttpMcp: boolean) =>
     };
   });
 
-describe("AntigravityAdapterV2 aiva.json MCP servers (aiva P38, P40)", () => {
+describe("AntigravityAdapterV2 aiva.json MCP servers (aiva P38, P40, P43)", () => {
   it.effect("puts aiva.json's servers, filled in for the thread, in session/new", () =>
     Effect.gen(function* () {
       const { servers, threadToken, t3Mcp, threadEnvironments } = yield* aivaSessionNew(true);
@@ -5565,6 +5565,8 @@ describe("AntigravityAdapterV2 aiva.json MCP servers (aiva P38, P40)", () => {
           { name: "Authorization", value: `Bearer ${threadToken}` },
           { name: "X-T3-Mcp-Url", value: t3Mcp.endpoint },
           { name: "X-T3-Mcp-Authorization", value: t3Mcp.authorizationHeader },
+          // P43 (AIV-673): marked as t3-code is, so Aiva declares a core set and a search-and-call pair.
+          { name: "t3-tool-exposure", value: "deferred-proxy" },
         ],
       });
       // The driver adds the thread's environment to the agent's (Antigravity keeps its own TMPDIR).
@@ -5601,6 +5603,9 @@ describe("AntigravityAdapterV2 aiva.json MCP servers (aiva P38, P40)", () => {
               "X-T3-Mcp-Authorization": t3Mcp.authorizationHeader,
             }),
           },
+          // P43 (AIV-673): agy shows its model about 45 KB of tool declarations and drops the rest,
+          // so the bridge marks Aiva's requests as t3-code's are, for a core set and a search pair.
+          { name: "T3_ACP_MCP_TOOL_EXPOSURE", value: "deferred-proxy" },
         ],
       });
     }).pipe(Effect.provide(layerSession), Effect.scoped),
