@@ -216,6 +216,9 @@ function trackProviderTurns(
   return { events, awaitTurns, awaitLatestTurn };
 }
 
+/** What each harness asked OpenCode's server to start with (Aiva P41). */
+const connectInputs: Array<{ readonly environment?: NodeJS.ProcessEnv }> = [];
+
 const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(function* (
   suffix: string,
   nativeSessionId: string,
@@ -246,8 +249,9 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     environment: {},
   }).pipe(
     Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
-      connectToOpenCodeServer: () =>
+      connectToOpenCodeServer: (input: { readonly environment?: NodeJS.ProcessEnv }) =>
         Effect.succeed({
+          ...(connectInputs.push(input) && {}),
           url: "http://test.invalid",
           version: "1.14.19",
           external: turnSettings.exitCode === undefined,
@@ -1002,6 +1006,72 @@ describe("OpenCodeAdapterV2", () => {
       assert.deepEqual(yield* register("user-mcp-owned", true), ["t3-code", "reports"]);
       // Another thread in the same directory would reach a server added to a shared one.
       assert.deepEqual(yield* register("user-mcp-external", false), []);
+    }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
+  it.effect("adds the host's own MCP servers and thread environment (Aiva P41)", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-opencode-aiva-mcp");
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* sessions.set({
+        environmentId: EnvironmentId.make("environment-opencode-test"),
+        threadId,
+        providerSessionId: `mcp-${threadId}`,
+        providerInstanceId: ProviderInstanceId.make("opencode-test"),
+        endpoint: "http://t3.invalid/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: false,
+        // As P38 puts `aiva.json` on the thread's session; a user server of the same name gives way.
+        extraHttpServers: [
+          {
+            name: "aiva",
+            url: "http://127.0.0.1:7000/mcp",
+            headers: { Authorization: "Bearer aiva", "X-Aiva-Thread": "thread-opencode-aiva-mcp" },
+          },
+        ],
+        extraEnvironment: { TMPDIR: "/tmp/aiva-thread", AIVA_SESSION_TMPDIR: "/tmp/aiva-thread" },
+        tools: {
+          ...EMPTY_MCP_PROVIDER_SESSION_TOOLS,
+          servers: [
+            { name: "aiva", transport: { type: "stdio", command: "old-aiva", args: [], env: [] } },
+            {
+              name: "reports",
+              transport: { type: "stdio", command: "reports-mcp", args: [], env: [] },
+            },
+          ],
+        },
+      });
+      const added: Array<{ name: string; config: Record<string, unknown> }> = [];
+      connectInputs.length = 0;
+      yield* makeOpenCodeRuntimeHarness(
+        "aiva-mcp",
+        "root",
+        {
+          event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          },
+          mcp: {
+            add: async (input: { name: string; config: Record<string, unknown> }) => {
+              added.push(input);
+              return { data: { [input.name]: { status: "connected" } } };
+            },
+          },
+        },
+        {},
+        { exitCode: Effect.never },
+      );
+      assert.deepEqual(
+        added.map((server) => server.name),
+        ["t3-code", "reports", "aiva"],
+      );
+      assert.deepEqual(added[2]!.config, {
+        type: "remote",
+        url: "http://127.0.0.1:7000/mcp",
+        headers: { Authorization: "Bearer aiva", "X-Aiva-Thread": "thread-opencode-aiva-mcp" },
+      });
+      assert.equal(connectInputs[0]?.environment?.TMPDIR, "/tmp/aiva-thread");
+      assert.equal(connectInputs[0]?.environment?.AIVA_SESSION_TMPDIR, "/tmp/aiva-thread");
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
