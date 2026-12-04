@@ -1,7 +1,7 @@
 /**
  * P44: `thread.parent.set` moves a thread under another parent in its project, or to the top level; its sub-sessions
- * take its new root. The old parent's delegated tasks for it can't follow (they're records on its runs): they end
- * there, and nobody is woken when it next finishes. Callers offer only valid parents; nothing here refuses a loop.
+ * take its new root. A parent that is the thread or under it is refused. The old parent's delegated tasks for it
+ * can't follow (they're records on its runs): they end there, and nobody is woken when it next finishes.
  */
 import type {
   OrchestrationV2AppThread,
@@ -24,6 +24,10 @@ export const parentSetLineage = (
   parentThreadId === null
     ? { lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: thread.id } }
     : linkedChildLineage(parent, thread.projectId);
+
+/** The result an old parent's task gets when its thread moves away, so it reads as ended. */
+export const PARENT_SET_TASK_RESULT =
+  "This sub-session was moved to another parent session, so it no longer reports here.";
 
 const ENDED = new Set<OrchestrationV2Subagent["status"]>([
   "completed",

@@ -80,6 +80,7 @@ import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import { PARENT_SET_TASK_RESULT } from "../aiva/parentSet.ts";
 import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -427,6 +428,92 @@ describe("OrchestratorMcpService", () => {
     }),
   );
 
+  it.effect(
+    "Aiva P44: a task its child was moved away from reads as ended while the child still runs",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-p44-old-parent");
+        const childThreadId = ThreadId.make("thread:mcp-p44-moved-child");
+        const taskId = NodeId.make("node:mcp-p44-task");
+        const parentProjection = {
+          thread: { id: parentThreadId },
+          runs: [],
+          contextTransfers: [],
+          subagents: [
+            {
+              id: taskId,
+              threadId: parentThreadId,
+              origin: "app_owned",
+              childThreadId,
+              driver: "codex",
+              model: "gpt-5.6-terra",
+              status: "cancelled",
+              result: PARENT_SET_TASK_RESULT,
+              completionDelivery: { state: "disposed", observedByRunId: null },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const childProjection = {
+          thread: { id: childThreadId, title: "Moved child" },
+          runs: [
+            {
+              id: RunId.make("run:mcp-p44-child"),
+              ordinal: 1,
+              status: "running",
+              delegatedTaskId: taskId,
+              startedAt: DateTime.makeUnsafe("2026-12-04T10:00:00Z"),
+            },
+          ],
+          contextTransfers: [],
+          messages: [],
+          subagents: [],
+          providerThreads: [],
+          providerTurns: [],
+          runtimeRequests: [],
+          turnItems: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: (threadId) =>
+              Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            dispatch: () => Effect.succeed({} as never),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-p44"),
+          requestNamespace: "provider-session:mcp-p44",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-p44",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const status = yield* service.taskStatus(scope, taskId);
+          // Ended, so a wait on it returns at once (endsTaskWait), not "starting" from the child's run.
+          assert.equal(status.status, "cancelled");
+          assert.equal(status.workState, "result_available");
+          assert.equal(status.summary, PARENT_SET_TASK_RESULT);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }),
+  );
   it.effect("reports a child run the provider has not started yet as starting", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-starting-parent");

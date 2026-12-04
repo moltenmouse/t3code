@@ -251,7 +251,7 @@ import {
 import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
 import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 import { linkedChildLineage } from "../aiva/linkedChild.ts";
-import { leftTask, parentSetLineage } from "../aiva/parentSet.ts";
+import { leftTask, PARENT_SET_TASK_RESULT, parentSetLineage } from "../aiva/parentSet.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -2148,6 +2148,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const queue = [threadId, ...sideChatIds];
     for (let index = 0; index < queue.length; index += 1) {
       for (const child of nested) {
+        if (child.parentThreadId !== queue[index] || visited.has(child.threadId)) continue;
+        visited.add(child.threadId);
+        queue.push(child.threadId);
+      }
+    }
+    return queue.slice(1);
+  });
+
+  // Aiva P44: everything under a thread, whatever its relationship (moved old-Aiva sessions have none), archived
+  // ones included. Parents come before their children.
+  const lineageDescendantIds = Effect.fn("Orchestrator.lineageDescendantIds")(function* (
+    threadId: ThreadId,
+  ) {
+    const family = yield* projectionStore
+      .listLiveNestedThreads(threadId, { anyRelationship: true })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const visited = new Set([threadId]);
+    const queue = [threadId];
+    for (let index = 0; index < queue.length; index += 1) {
+      for (const child of family) {
         if (child.parentThreadId !== queue[index] || visited.has(child.threadId)) continue;
         visited.add(child.threadId);
         queue.push(child.threadId);
@@ -6667,6 +6687,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
               mapDispatchError(command),
             );
+    // No loops: the new parent can't be the thread or anything under it, archived or not.
+    for (
+      let above: OrchestrationV2AppThread | null = parent, steps = 0;
+      above !== null && steps < 10_000;
+      steps += 1
+    ) {
+      if (above.id === thread.id) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.parentThreadId} is ${command.threadId} or under it, so it can't be its parent.`,
+        });
+      }
+      const up = above.lineage.parentThreadId;
+      above =
+        up === null
+          ? null
+          : yield* projectionStore
+              .getThread(up)
+              .pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+                }),
+                mapDispatchError(command),
+              );
+    }
     const next = parentSetLineage(thread, command.parentThreadId, parent);
     if ("refused" in next) {
       return yield* new OrchestratorDispatchError({
@@ -6741,7 +6787,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         driver: latest.driver,
         providerInstanceId: latest.providerInstanceId,
         occurredAt: now,
-        payload: { ...latest, status: "cancelled", completedAt: now, updatedAt: now },
+        // Ended with a result, so its status reads as ended everywhere and a wait on it returns.
+        payload: {
+          ...latest,
+          status: "cancelled",
+          result: latest.result ?? PARENT_SET_TASK_RESULT,
+          completedAt: now,
+          updatedAt: now,
+        },
       });
     }
   });
@@ -18378,7 +18431,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const oldParentId = (yield* findThread(command.threadId))?.lineage.parentThreadId ?? null;
       const moved = threadDispatch.withLock(
         command.threadId,
-        liveDeletionCascadeIds(command.threadId).pipe(
+        lineageDescendantIds(command.threadId).pipe(
           Effect.flatMap((cascadeIds) =>
             cascadeIds.reduceRight(
               (locked, cascadeId) => threadDispatch.withLock(cascadeId, locked),

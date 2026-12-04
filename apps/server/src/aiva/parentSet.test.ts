@@ -218,6 +218,43 @@ it.layer(layerTest)("thread.parent.set (Aiva P44)", (it) => {
   );
 
   it.effect(
+    "refuses a loop: the thread itself or anything under it, an archived one included",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const top = ThreadId.make("thread:p44-loop-top");
+        const middle = ThreadId.make("thread:p44-loop-middle");
+        const bottom = ThreadId.make("thread:p44-loop-bottom");
+        yield* create(top);
+        yield* create(middle, { parentThreadId: top });
+        yield* create(bottom, { parentThreadId: middle });
+        // Archived, the middle one leaves the lists, but the bottom one is still under the top one.
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("archive:p44-loop-middle"),
+          threadId: middle,
+        });
+        for (const parent of [top, middle, bottom]) {
+          const refused = yield* setParent(top, parent).pipe(Effect.flip);
+          assert.strictEqual(refused._tag, "OrchestratorDispatchError");
+        }
+        const refused = yield* setParent(middle, bottom).pipe(Effect.flip);
+        assert.strictEqual(refused._tag, "OrchestratorDispatchError");
+        assert.deepStrictEqual(yield* lineageOf(top), {
+          parentThreadId: null,
+          relationshipToParent: null,
+          rootThreadId: top,
+        });
+        assert.strictEqual((yield* lineageOf(middle)).parentThreadId, top);
+        // A sibling's family is fine.
+        const other = ThreadId.make("thread:p44-loop-other");
+        yield* create(other);
+        yield* setParent(other, bottom);
+        assert.strictEqual((yield* lineageOf(other)).parentThreadId, bottom);
+      }),
+  );
+
+  it.effect(
     "refuses a missing parent, one in another project or a deleted thread, changing nothing",
     () =>
       Effect.gen(function* () {
