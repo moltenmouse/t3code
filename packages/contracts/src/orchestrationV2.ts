@@ -3454,6 +3454,16 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
   }),
+  /**
+   * Aiva P44: a person moves a thread under another parent in its project, or to the top level (`null`). Its own
+   * sub-sessions move with it. The old parent stops waiting on it: its open delegated tasks for the thread end there.
+   */
+  Schema.Struct({
+    type: Schema.Literal("thread.parent.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    parentThreadId: Schema.NullOr(ThreadId),
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
     commandId: CommandId,
