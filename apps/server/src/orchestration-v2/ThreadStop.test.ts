@@ -44,6 +44,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { pendingStoppedDelegatedTasks } from "./RestartBackgroundNote.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { PARENT_SET_TASK_RESULT } from "../aiva/parentSet.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -2460,5 +2461,57 @@ it.effect(
         }).map((task) => task.id),
         [childTask.id],
       );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "Aiva P44: a child moved to another parent ends its old task and isn't the old parent's to stop",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const oldParent = ThreadId.make("thread:p44-old-parent");
+      const newParent = ThreadId.make("thread:p44-new-parent");
+      yield* createWatchingThread(oldParent, 44);
+      yield* createWatchingThread(newParent, 45);
+      yield* send(oldParent, "parent", "start_immediately");
+      const worker = yield* delegate(oldParent, "p44 moved worker");
+      const running = (yield* threadState(worker)).runs;
+      assert.isTrue(
+        running.some((run) => !["completed", "interrupted", "cancelled"].includes(run)),
+      );
+
+      yield* orchestrator.dispatch({
+        type: "thread.parent.set",
+        commandId: CommandId.make("p44-move-worker"),
+        threadId: worker,
+        parentThreadId: newParent,
+      });
+      const task = (yield* orchestrator.getThreadProjection(oldParent)).subagents.find(
+        (candidate) => candidate.childThreadId === worker,
+      )!;
+      assert.equal(task.status, "cancelled");
+      assert.equal(task.result, PARENT_SET_TASK_RESULT);
+      assert.equal(task.completionDelivery?.state, "disposed");
+
+      // Stop on the old parent leaves the moved worker working.
+      yield* threads.stopDelegatedTasks({
+        threadId: oldParent,
+        commandId: CommandId.make("p44-stop-old-parent"),
+      });
+      assert.deepEqual((yield* threadState(worker)).runs, running);
+
+      // Moved back, it's the old parent's to stop again.
+      yield* orchestrator.dispatch({
+        type: "thread.parent.set",
+        commandId: CommandId.make("p44-move-worker-back"),
+        threadId: worker,
+        parentThreadId: oldParent,
+      });
+      yield* threads.stopDelegatedTasks({
+        threadId: oldParent,
+        commandId: CommandId.make("p44-stop-old-parent-again"),
+      });
+      assert.include((yield* threadState(worker)).runs, "interrupted");
     }).pipe(Effect.provide(layerTest)),
 );

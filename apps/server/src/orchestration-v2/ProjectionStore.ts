@@ -611,6 +611,8 @@ export interface ProjectionStoreV2Shape {
   /** Undeleted subagents and side chats in the thread's root family, archived or not, with their parent. */
   readonly listLiveNestedThreads: (
     threadId: ThreadId,
+    /** Aiva P44: every child in the family, whatever its relationship (moved old-Aiva sessions have none). */
+    options?: { readonly anyRelationship?: boolean },
   ) => Effect.Effect<
     ReadonlyArray<{ readonly threadId: ThreadId; readonly parentThreadId: ThreadId }>,
     ProjectionStoreV2Error
@@ -6989,7 +6991,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
     // Subagents and side chats share their parent's root, so the root index bounds the read.
-    const listLiveNestedThreads: ProjectionStoreV2Shape["listLiveNestedThreads"] = (threadId) =>
+    const listLiveNestedThreads: ProjectionStoreV2Shape["listLiveNestedThreads"] = (
+      threadId,
+      options,
+    ) =>
       sql<{ readonly thread_id: string; readonly parent_thread_id: string }>`SELECT
           t.thread_id,
           json_extract(t.payload_json, '$.lineage.parentThreadId') AS parent_thread_id
@@ -7002,7 +7007,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           )
           AND t.deleted_at IS NULL
           AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
-          AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+          AND (${options?.anyRelationship === true ? 1 : 0} = 1
+            OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
             OR json_extract(t.payload_json, '$.lineage.sideChat') = 1)
         ORDER BY t.thread_id`.pipe(
         Effect.map((rows) =>

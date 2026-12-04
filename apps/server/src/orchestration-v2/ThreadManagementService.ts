@@ -1912,6 +1912,9 @@ const make = Effect.gen(function* () {
       if (stoppedChildThreadIds.has(threadId)) continue;
       stoppedChildThreadIds.add(threadId);
       yield* Effect.gen(function* () {
+        // Aiva P44: a child a person moved to another parent is no longer this thread's to stop.
+        const { thread: childThread } = yield* orchestrator.getThreadRecords(threadId, []);
+        if (childThread.lineage.parentThreadId !== input.threadId) return;
         let shouldStop = activeChildThreadIds.has(threadId);
         let hasAppOwnedChildren = true;
         if (!shouldStop) {

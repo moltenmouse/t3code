@@ -251,6 +251,7 @@ import {
 import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
 import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 import { linkedChildLineage } from "../aiva/linkedChild.ts";
+import { leftTask, PARENT_SET_TASK_RESULT, parentSetLineage } from "../aiva/parentSet.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -768,6 +769,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.stop":
     case "thread.context.reset":
     case "thread.mcp.reset":
+    case "thread.parent.set":
     case "thread.handoff.update":
     case "thread.link-origin.adopt":
     case "provider.switch":
@@ -2146,6 +2148,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const queue = [threadId, ...sideChatIds];
     for (let index = 0; index < queue.length; index += 1) {
       for (const child of nested) {
+        if (child.parentThreadId !== queue[index] || visited.has(child.threadId)) continue;
+        visited.add(child.threadId);
+        queue.push(child.threadId);
+      }
+    }
+    return queue.slice(1);
+  });
+
+  // Aiva P44: everything under a thread, whatever its relationship (moved old-Aiva sessions have none), archived
+  // ones included. Parents come before their children.
+  const lineageDescendantIds = Effect.fn("Orchestrator.lineageDescendantIds")(function* (
+    threadId: ThreadId,
+  ) {
+    const family = yield* projectionStore
+      .listLiveNestedThreads(threadId, { anyRelationship: true })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const visited = new Set([threadId]);
+    const queue = [threadId];
+    for (let index = 0; index < queue.length; index += 1) {
+      for (const child of family) {
         if (child.parentThreadId !== queue[index] || visited.has(child.threadId)) continue;
         visited.add(child.threadId);
         queue.push(child.threadId);
@@ -6638,6 +6660,144 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     },
   );
+
+  // Aiva P44: a thread moved under another parent or to the top level, its sub-sessions with it (aiva/parentSet.ts).
+  // `descendants`: its live sub-sessions and side chats, read under their locks; the old parent's lock is held too.
+  const dispatchThreadParentSet = Effect.fn("orchestrationV2.dispatch.threadParentSet")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "thread.parent.set" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    descendants: ReadonlyArray<ThreadId>,
+  ) {
+    const thread = yield* projectionStore
+      .getThread(command.threadId)
+      .pipe(mapDispatchError(command));
+    if (thread.deletedAt !== null) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Thread ${command.threadId} is deleted.`,
+      });
+    }
+    const parent =
+      command.parentThreadId === null
+        ? null
+        : yield* projectionStore
+            .getThread(command.parentThreadId)
+            .pipe(
+              Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
+              mapDispatchError(command),
+            );
+    // No loops: the new parent can't be the thread or anything under it, archived or not.
+    for (
+      let above: OrchestrationV2AppThread | null = parent, steps = 0;
+      above !== null && steps < 10_000;
+      steps += 1
+    ) {
+      if (above.id === thread.id) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.parentThreadId} is ${command.threadId} or under it, so it can't be its parent.`,
+        });
+      }
+      const up = above.lineage.parentThreadId;
+      above =
+        up === null
+          ? null
+          : yield* projectionStore
+              .getThread(up)
+              .pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+                }),
+                mapDispatchError(command),
+              );
+    }
+    const next = parentSetLineage(thread, command.parentThreadId, parent);
+    if ("refused" in next) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: next.refused,
+      });
+    }
+    const now = yield* DateTime.now;
+    const emitEvent = emit(events, command);
+    yield* emitEvent({
+      type: "thread.metadata-updated",
+      threadId: thread.id,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: now,
+      payload: { ...thread, lineage: next.lineage, updatedAt: now },
+    });
+    for (const id of descendants) {
+      const descendant = yield* projectionStore.getThread(id).pipe(mapDispatchError(command));
+      if (descendant.lineage.rootThreadId === next.lineage.rootThreadId) continue;
+      yield* emitEvent({
+        type: "thread.metadata-updated",
+        threadId: descendant.id,
+        providerInstanceId: descendant.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...descendant,
+          lineage: { ...descendant.lineage, rootThreadId: next.lineage.rootThreadId },
+          updatedAt: now,
+        },
+      });
+    }
+    // The old parent's delegated tasks for it are records on its runs, so they stay there: it stops waiting on them.
+    const oldParentId = thread.lineage.parentThreadId;
+    if (oldParentId === null || oldParentId === command.parentThreadId) return;
+    const { subagents } = yield* projectionStore
+      .getThreadRecords(oldParentId, ["subagents"], { subagentChildThreadIds: [thread.id] })
+      .pipe(
+        Effect.catchTags({
+          ProjectionStoreThreadNotFoundError: () => Effect.succeed({ subagents: [] }),
+        }),
+        mapDispatchError(command),
+      );
+    for (const task of subagents) {
+      const left = leftTask(task, thread.id);
+      if (left === null) continue;
+      if (left.dispose) {
+        yield* dispatchDelegatedTaskCompletionDeliveryResolution(
+          {
+            type: "delegated_task.completion-delivery.dispose",
+            commandId: CommandId.make(`${command.commandId}:dispose:${task.id}`),
+            parentThreadId: oldParentId,
+            taskId: task.id,
+          },
+          events,
+        );
+      }
+      if (!left.cancel) continue;
+      const latest =
+        (yield* Ref.get(events))
+          .flatMap((event) =>
+            event.type === "subagent.updated" && event.payload.id === task.id
+              ? [event.payload]
+              : [],
+          )
+          .at(-1) ?? task;
+      yield* emitEvent({
+        type: "subagent.updated",
+        threadId: oldParentId,
+        ...(latest.runId === null ? {} : { runId: latest.runId }),
+        nodeId: latest.id,
+        driver: latest.driver,
+        providerInstanceId: latest.providerInstanceId,
+        occurredAt: now,
+        // Ended with a result, so its status reads as ended everywhere and a wait on it returns.
+        payload: {
+          ...latest,
+          status: "cancelled",
+          result: latest.result ?? PARENT_SET_TASK_RESULT,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+    }
+  });
 
   // Aiva P21: old Aiva's "Reset MCP". The thread's live provider sessions detach and its native threads stay, so
   // the next turn resumes the same conversation in a session that connects its MCP servers afresh. A busy thread
@@ -17520,6 +17680,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.mcp.reset":
         yield* dispatchThreadMcpReset(command, events, effects);
         break;
+      case "thread.parent.set":
+        yield* dispatchThreadParentSet(command, events, cascadeIds);
+        break;
       case "thread.project.adopt-folder":
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
@@ -18262,6 +18425,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* skipsSourceLock
         ? dispatch
         : threadDispatch.withLock(command.sourceThreadId, dispatch);
+    }
+    // Aiva P44: the old parent, then the thread, then its sub-sessions (ancestors lock before descendants).
+    if (command.type === "thread.parent.set") {
+      const oldParentId = (yield* findThread(command.threadId))?.lineage.parentThreadId ?? null;
+      const moved = threadDispatch.withLock(
+        command.threadId,
+        lineageDescendantIds(command.threadId).pipe(
+          Effect.flatMap((cascadeIds) =>
+            cascadeIds.reduceRight(
+              (locked, cascadeId) => threadDispatch.withLock(cascadeId, locked),
+              dispatchWithReceiptEffect(command, cascadeIds),
+            ),
+          ),
+        ),
+      );
+      return yield* oldParentId === null || oldParentId === command.threadId
+        ? moved
+        : threadDispatch.withLock(oldParentId, moved);
     }
     if (
       command.type === "thread.delete" ||
