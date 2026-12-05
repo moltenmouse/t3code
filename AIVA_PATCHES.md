@@ -84,7 +84,7 @@ On 14 Nov 2026 (AIV-577) the queue was rebased from `322f6544` (v0.1.7, 3 Nov) o
 
 | Workflow           | What it does                                                                                                                                                                                                                                         |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aiva-release.yml` | Builds the JS bundle once, then the CLI archive on Linux x64 and arm64 (smoke-tested), then publishes the GitHub release with checksums and feed files. Run it by hand, or push a `v*-aiva.*` tag                                                    |
+| `aiva-release.yml` | Builds the JS bundle once, then the CLI archive on Linux x64 and arm64 (smoke-tested), then publishes the GitHub release with checksums and feed files, and records it in Quantify's Aiva t3 pipeline (secret `QUANTIFY_KEY_T3`). Run it by hand, or push a `v*-aiva.*` tag |
 | `aiva-rebase.yml`  | Daily: if upstream has a newer stable tag than `AIVA_BASE`, rebases the patch queue onto it in `aiva-on-<tag>`, builds and smoke-tests it, and opens an issue with the result. Run with `promote: true` to move `aiva` to that branch and release it |
 
 ## Patches

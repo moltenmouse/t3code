@@ -6,7 +6,9 @@
 # and the Windows one isn't signed. No Intel macOS build: Node can't make t3's
 # single executable there (see release.yml). Windows is built on Linux, as
 # upstream does (cargo-xwin, and the target's Node for the executable), and
-# its archive is smoke-tested on a Windows runner.
+# its archive is smoke-tested on a Windows runner. A published release is recorded in Quantify's
+# Aiva t3 pipeline (secret QUANTIFY_KEY_T3; skipped without it), by .github/scripts/quantify-release.sh,
+# a copy of moltenmouse/aiva-core's.
 name: aiva-release
 
 on:
@@ -84,6 +86,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       ref: ${{ steps.v.outputs.ref }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -105,6 +108,9 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          # The one commit every job builds, the release is tagged at and Quantify records, even if
+          # the branch moves during the run.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Building t3 $version from $ref"
 
   bundle:
@@ -114,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.version.outputs.ref }}
+          ref: ${{ needs.version.outputs.sha }}
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
@@ -175,7 +181,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.version.outputs.ref }}
+          ref: ${{ needs.version.outputs.sha }}
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
         with:
@@ -280,6 +286,9 @@ jobs:
     needs: [version, cli, cli-smoke-windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/scripts
       - name: Download CLI archives
         uses: actions/download-artifact@v8
         with:
@@ -318,7 +327,13 @@ jobs:
           fi
           gh release create "$tag" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "${{ needs.version.outputs.ref == 'aiva' && 'aiva' || github.sha }}" \
+            --target "${{ needs.version.outputs.sha }}" \
             --title "t3 ${version} (Aiva)" \
             --notes "Upstream $(echo "$version" | sed 's/-aiva\..*//') plus the patches in AIVA_PATCHES.md." \
             --latest
+      - name: Record in Quantify
+        env:
+          QUANTIFY_KEY: ${{ secrets.QUANTIFY_KEY_T3 }}
+          QUANTIFY_COMMIT: ${{ needs.version.outputs.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: QUANTIFY_NAME="Aiva t3 $VERSION" QUANTIFY_VERSION="$VERSION" bash .github/scripts/quantify-release.sh
