@@ -17,6 +17,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 
 import { makeClaudeTextGeneration } from "../../textGeneration/ClaudeTextGeneration.ts";
+import { aivaCurrentTokenEnv } from "../../aiva/oauthToken.ts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ServerConfig from "../../config.ts";
@@ -246,7 +247,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
         Effect.sync(usageProbe.prepare).pipe(
-          Effect.andThen(probeClaudeCapabilities(usageProbe.config, processEnv, stateDir)),
+          // P46: the account's current token, not the settings' copy (AIV-744).
+          Effect.andThen(
+            Effect.suspend(() =>
+              probeClaudeCapabilities(usageProbe.config, aivaCurrentTokenEnv(processEnv), stateDir),
+            ),
+          ),
           Effect.flatMap((capabilities) =>
             aivaProbeOrganizationId.pipe(
               Effect.map((workspaceId) => ({
@@ -314,7 +320,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             checkClaudeProviderStatus(
               effectiveConfig,
               () => resolveCapabilities,
-              processEnv,
+              aivaCurrentTokenEnv(processEnv),
               stateDir,
               catalog,
               scopedLimitNames,

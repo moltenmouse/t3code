@@ -124,6 +124,17 @@ export function aivaOAuthTokenEnv<E extends Record<string, string | undefined>>(
   };
 }
 
+/**
+ * P46: `env` with the token file's current token in place of the settings' copy, and nothing else
+ * changed: for t3's own Claude calls outside a turn (status and usage probe, text generation). The
+ * sidecar leaves the settings' copy alone while turns run on the account, since changing it
+ * rebuilds the instance and ends them (AIV-744). Unchanged (the same object) without a newer token.
+ */
+export function aivaCurrentTokenEnv<E extends Record<string, string | undefined>>(env: E): E {
+  const token = aivaCurrentOAuthToken(env);
+  return token === null || token === env[TOKEN_ENV] ? env : { ...env, [TOKEN_ENV]: token };
+}
+
 const openedTokens = new WeakMap<object, { readonly env: Record<string, string | undefined> }>();
 
 /** Remembers which token a Claude process (its query session) was started with. */

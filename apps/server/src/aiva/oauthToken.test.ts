@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
   aivaClaudeTokenStale,
   aivaCurrentOAuthToken,
+  aivaCurrentTokenEnv,
   aivaOAuthTokenEnv,
   aivaOAuthTokenOption,
   aivaRememberClaudeToken,
@@ -215,6 +216,28 @@ describe("a renewed Claude login reaches the next turn", () => {
     expect(aivaCurrentOAuthToken({ [TOKEN_FILE_ENV]: NodePath.join(dir, "missing") })).toBeNull();
     const plain = { CLAUDE_CODE_OAUTH_TOKEN: "token-old" };
     expect(aivaOAuthTokenEnv(plain)).toBe(plain);
+  });
+
+  // P46 (AIV-744): the sidecar renews under running turns without touching the settings (a settings
+  // change rebuilds the instance and ends them), so t3's probe and text generation read the file too.
+  it("gives t3's own Claude calls the token file's token, and nothing else", () => {
+    const file = NodePath.join(tempDir(), "claude-account-9");
+    NodeFS.writeFileSync(file, "token-new\n");
+    const settingsEnv = {
+      CLAUDE_CODE_OAUTH_TOKEN: "token-old",
+      [TOKEN_FILE_ENV]: file,
+      HOME: "/h",
+    };
+    expect(aivaCurrentTokenEnv(settingsEnv)).toEqual({
+      ...settingsEnv,
+      CLAUDE_CODE_OAUTH_TOKEN: "token-new",
+    });
+    const current = { ...settingsEnv, CLAUDE_CODE_OAUTH_TOKEN: "token-new" };
+    expect(aivaCurrentTokenEnv(current)).toBe(current);
+    const plain = { CLAUDE_CODE_OAUTH_TOKEN: "token-old" };
+    expect(aivaCurrentTokenEnv(plain)).toBe(plain);
+    NodeFS.writeFileSync(file, "");
+    expect(aivaCurrentTokenEnv(settingsEnv)).toBe(settingsEnv);
   });
 
   it("tells a live process holding a replaced token from one that's current", () => {
