@@ -363,7 +363,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       yield* Effect.sync(usageProbe.prepare);
       const probed = yield* probeClaudeCapabilities(
         usageProbe.config,
-        processEnv,
+        aivaCurrentTokenEnv(processEnv),
         stateDir,
         "usageOnly",
       ).pipe(Effect.result);
@@ -567,7 +567,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       snapshotForCwd: (cwd: string) =>
         snapshot.getSnapshot.pipe(
           Effect.flatMap((machineSnapshot) =>
-            probeClaudeWorkspaceSnapshot(effectiveConfig, machineSnapshot, cwd, processEnv),
+            probeClaudeWorkspaceSnapshot(
+              effectiveConfig,
+              machineSnapshot,
+              cwd,
+              aivaCurrentTokenEnv(processEnv),
+            ),
           ),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
