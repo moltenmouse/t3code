@@ -51,6 +51,11 @@ export interface AivaSettings {
    * Aiva hub, which forwards each request to this machine (`<base>/<task>/<token>`).
    */
   readonly webhookBaseUrl: string | null;
+  /**
+   * P47: where to ask, as each turn starts, for a short note the agent gets with the turn's message (the
+   * sidecar's list of what's still open in the session). Templates as an MCP server's; null: no note.
+   */
+  readonly turnNote: AivaMcpServer | null;
 }
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,128}$/;
@@ -84,18 +89,21 @@ const stringRecord = (value: unknown, validKey: RegExp): Readonly<Record<string,
       )
     : {};
 
+/** An HTTP endpoint with its headers (an MCP server, the turn note), or null when it isn't one. */
+const httpEndpoint = (value: unknown): AivaMcpServer | null =>
+  isRecord(value) && typeof value.url === "string" && /^https?:\/\//.test(value.url)
+    ? { url: value.url, headers: stringRecord(value.headers, /^[A-Za-z0-9-]+$/) }
+    : null;
+
 /** Reads the settings shape leniently: unknown keys and invalid entries are ignored. */
 export function parseAivaSettings(raw: unknown): AivaSettings {
   const input = isRecord(raw) ? raw : {};
   const mcpServers: Record<string, AivaMcpServer> = {};
   if (isRecord(input.mcpServers)) {
     for (const [name, server] of Object.entries(input.mcpServers)) {
-      if (!SERVER_NAME.test(name) || RESERVED_SERVERS.has(name) || !isRecord(server)) continue;
-      if (typeof server.url !== "string" || !/^https?:\/\//.test(server.url)) continue;
-      mcpServers[name] = {
-        url: server.url,
-        headers: stringRecord(server.headers, /^[A-Za-z0-9-]+$/),
-      };
+      if (!SERVER_NAME.test(name) || RESERVED_SERVERS.has(name)) continue;
+      const parsed = httpEndpoint(server);
+      if (parsed !== null) mcpServers[name] = parsed;
     }
   }
   return {
@@ -121,6 +129,7 @@ export function parseAivaSettings(raw: unknown): AivaSettings {
       /^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/)[^\s?#]+$/.test(input.webhookBaseUrl)
         ? input.webhookBaseUrl.replace(/\/+$/, "")
         : null,
+    turnNote: httpEndpoint(input.turnNote),
   };
 }
 
