@@ -7,7 +7,7 @@
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 
 /** The first run after the thread's latest reset, or 0 when it was never reset. */
-export function aivaContextResetBoundary(
+function aivaContextResetBoundary(
   projection: Pick<OrchestrationV2ThreadProjection, "providerThreads">,
 ): number {
   const reset = Math.max(

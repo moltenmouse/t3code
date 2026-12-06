@@ -43,7 +43,7 @@ export function aivaFailedBeforeStart(
 }
 
 /** The attempt a start error names (upstream's `ProviderTurnStartError.attemptId`), when it read the run. */
-export function failingAttemptId(error: unknown): RunAttemptId | undefined {
+function failingAttemptId(error: unknown): RunAttemptId | undefined {
   return typeof error === "object" &&
     error !== null &&
     "attemptId" in error &&
