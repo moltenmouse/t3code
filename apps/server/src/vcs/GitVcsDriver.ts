@@ -65,6 +65,8 @@ export interface ExecuteGitInput {
   readonly appendTruncationMarker?: boolean;
   /** With appendTruncationMarker, line callbacks continue beyond the buffer cap for progress-only consumers. */
   readonly keepLineCallbacksAfterTruncation?: boolean;
+  /** aiva P45: with appendTruncationMarker, git is stopped at the cap and counts as succeeded. */
+  readonly stopAtOutputLimit?: boolean;
   readonly progress?: ExecuteGitProgress;
   /** Writes .git/config, which every worktree shares and Git locks without waiting. */
   readonly writesSharedConfig?: boolean;

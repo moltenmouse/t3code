@@ -63,6 +63,12 @@ import {
   parseRemoteNamesInGitOrder,
   parseRemoteRefWithRemoteNames,
 } from "../git/remoteRefs.ts";
+import {
+  exitCodeAfterOutputLimit,
+  gitOutputStop,
+  type GitOutputStop,
+  killAtOutputLimit,
+} from "../aiva/gitOutputLimit.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as ServerConfig from "../config.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
@@ -241,6 +247,7 @@ interface ExecuteGitOptions {
   maxOutputBytes?: number | undefined;
   appendTruncationMarker?: boolean | undefined;
   keepLineCallbacksAfterTruncation?: boolean | undefined;
+  stopAtOutputLimit?: boolean | undefined;
   progress?: GitVcsDriver.ExecuteGitProgress | undefined;
   writesSharedConfig?: boolean | undefined;
   pushes?: boolean | undefined;
@@ -989,6 +996,7 @@ const collectOutput = Effect.fnUntraced(function* (
   appendTruncationMarker: boolean,
   onLine: ((line: string) => Effect.Effect<void, never>) | undefined,
   keepLineCallbacksAfterTruncation = false,
+  stop?: GitOutputStop,
 ): Effect.fn.Return<{ readonly text: string; readonly truncated: boolean }, GitCommandError> {
   const lineDecoder = keepLineCallbacksAfterTruncation && onLine ? new TextDecoder() : null;
   const lineStreamDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -1027,7 +1035,7 @@ const collectOutput = Effect.fnUntraced(function* (
         yield* emitCompleteLines(false);
         if (lineBuffer.length > maxPendingLineBytes) lineBuffer = "";
       }
-      return;
+      return true;
     }
     const nextBytes = bytes + chunk.byteLength;
     if (!appendTruncationMarker && nextBytes > maxOutputBytes) {
@@ -1052,9 +1060,12 @@ const collectOutput = Effect.fnUntraced(function* (
         : lineStreamDecoder.decode(chunkToDecode, { stream: !truncated });
       yield* emitCompleteLines(false);
     }
+    // aiva P45: at the cap, read no further (the caller then stops git).
+    if (stop && truncated) stop.reached = true;
+    return !stop?.reached;
   });
 
-  yield* Stream.runForEach(stream, processChunk).pipe(
+  yield* Stream.runForEachWhile(stream, processChunk).pipe(
     Effect.catchTags({
       PlatformError: (cause) =>
         new GitCommandError({
@@ -1392,6 +1403,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const timeoutMs = input.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : input.timeoutMs;
       const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       const appendTruncationMarker = input.appendTruncationMarker ?? false;
+      const outputStop = gitOutputStop(input);
 
       const runGitCommand = Effect.fn("runGitCommand")(function* () {
         const trace2Monitor = yield* createTrace2Monitor(commandInput, input.progress).pipe(
@@ -1464,7 +1476,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               appendTruncationMarker,
               input.progress?.onStdoutLine,
               input.keepLineCallbacksAfterTruncation,
-            ),
+              outputStop,
+            ).pipe(Effect.tap(() => killAtOutputLimit(outputStop, child.kill()))),
             collectOutput(
               commandInput,
               child.stderr,
@@ -1473,7 +1486,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               input.progress?.onStderrLine,
               input.keepLineCallbacksAfterTruncation,
             ),
-            child.exitCode.pipe(
+            exitCodeAfterOutputLimit(outputStop, child.exitCode).pipe(
               Effect.mapError(
                 (cause) =>
                   new GitCommandError({
@@ -1614,6 +1627,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...(options.keepLineCallbacksAfterTruncation
         ? { keepLineCallbacksAfterTruncation: true }
         : {}),
+      ...(options.stopAtOutputLimit ? { stopAtOutputLimit: true } : {}),
       ...(options.progress ? { progress: options.progress } : {}),
       ...(options.writesSharedConfig ? { writesSharedConfig: true } : {}),
       ...(options.pushes ? { pushes: true } : {}),
@@ -5694,7 +5708,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               "GitVcsDriver.getReviewDiffPreview.commitPatch",
               cwd,
               [...diffArgs, "--patch", commit.parent, commit.sha, "--", ...pathArgs],
-              { maxOutputBytes: patchLimit, appendTruncationMarker: true },
+              { maxOutputBytes: patchLimit, appendTruncationMarker: true, stopAtOutputLimit: true },
             );
       const diffHash = yield* hashDiff(patch.stdout, files);
       return {
@@ -5792,7 +5806,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         "GitVcsDriver.getReviewDiffPreview.patch",
         cwd,
         [...diffArgs, "--patch", stat.ref, "--", ...pathArgs],
-        { maxOutputBytes: patchLimit, appendTruncationMarker: true, env },
+        { maxOutputBytes: patchLimit, appendTruncationMarker: true, stopAtOutputLimit: true, env },
       );
       return { ...patch, files: stat.files };
     });
