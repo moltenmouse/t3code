@@ -28,6 +28,8 @@ const CODEX_NATIVE_TOOL_CONFIG: Readonly<Record<string, Readonly<Record<string, 
     "tools.experimental_request_user_input.enabled": false,
     "features.default_mode_request_user_input": false,
   },
+  // P48: the to-do list, which t3's own CODEX_THREAD_CONFIG turns on before these overrides.
+  update_plan: { "tools.update_plan.enabled": false },
 };
 
 const union = (existing: unknown, extra: ReadonlyArray<string>): Array<string> =>
