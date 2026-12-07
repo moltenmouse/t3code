@@ -1,9 +1,10 @@
 /**
  * P36 (Aiva): `GET /api/aiva/usage-records?threadId=…&afterRun=…&runs=…` pages a thread's runs (a run-less thread's
- * provider turns) with only what the sidecar's usage count reads, so no count loads a whole thread (AIV-666). Turn
- * item fields and failure flags are worked out in SQLite: no body or output reaches the heap. Shape: AIVA_PATCHES P36.
+ * provider turns) with only what the sidecar's usage count reads, each read driven by the page's own ids on a
+ * reader (AIV-666, AIV-793). Fields and failure flags are worked out in SQLite. Shape: AIVA_PATCHES P36.
  */
 import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -37,8 +38,9 @@ interface ItemRow {
 }
 
 const parse = (text: string): Json => JSON.parse(text) as Json;
+// Each id once: the reads join on these lists, where a repeat would repeat rows.
 const ids = (values: ReadonlyArray<unknown>) =>
-  JSON.stringify(values.filter((v): v is string => typeof v === "string"));
+  JSON.stringify([...new Set(values.filter((v): v is string => typeof v === "string"))]);
 
 /** A turn item with only what a count needs. */
 function slimItem(row: ItemRow): Json {
@@ -75,10 +77,14 @@ function slimCheckpoint(checkpoint: Json): Json {
 
 class NoSuchThread extends Schema.TaggedError<NoSuchThread>()("AivaUsageRecordsNoSuchThread", {}) {}
 
-/** What every page carries besides its runs: the thread's provider threads, sessions and sub-agents. */
+/**
+ * What a page carries besides its runs: the thread's provider threads and sessions (each page: the sidecar counts a
+ * page by them) and, on the last page only, its sub-agents (the sidecar's clean-up keeps the last page's).
+ */
 const threadRecords = Effect.fn("aiva.usageRecords.threadRecords")(function* (
   sql: SqlClient.SqlClient,
   threadId: string,
+  last: boolean,
 ) {
   const pick = (row: { readonly payload_json: string }) => {
     const p = parse(row.payload_json);
@@ -89,18 +95,19 @@ const threadRecords = Effect.fn("aiva.usageRecords.threadRecords")(function* (
       nativeThreadRef: p.nativeThreadRef ?? null,
     };
   };
+  // Owned through one of the thread's nodes: probed per provider thread, never a list of all its nodes.
   const providerThreads = (yield* sql<{ readonly payload_json: string }>`
-    SELECT payload_json FROM orchestration_v2_projection_provider_threads
-    WHERE thread_id = ${threadId} OR owner_node_id IN (
-      SELECT node_id FROM orchestration_v2_projection_nodes WHERE thread_id = ${threadId})`).map(
-    pick,
-  );
+    SELECT pt.payload_json FROM orchestration_v2_projection_provider_threads AS pt
+    WHERE pt.thread_id = ${threadId} OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_nodes AS n
+      WHERE n.node_id = pt.owner_node_id AND n.thread_id = ${threadId})`).map(pick);
   const providerSessions = (yield* sql<{ readonly payload_json: string }>`
     SELECT DISTINCT sessions.payload_json
     FROM orchestration_v2_projection_provider_sessions AS sessions
     INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings
       ON bindings.provider_session_id = sessions.provider_session_id
     WHERE bindings.thread_id = ${threadId}`).map(pick);
+  if (!last) return { providerThreads, providerSessions };
   const subagents = yield* sql<{ readonly childThreadId: string }>`
     SELECT child_thread_id AS childThreadId FROM orchestration_v2_projection_subagents
     WHERE thread_id = ${threadId} AND child_thread_id IS NOT NULL`;
@@ -133,36 +140,35 @@ export const outputFailedSql = (
   FROM (SELECT value AS o FROM json_each(json_array(replace(replace(replace(
     lower(substr(${output}, 1, ${MAX_FAILURE_OUTPUT})), char(9), ' '), char(10), ' '), char(13), ' ')))))`;
 
-/** One page of a thread's usage records (see the module comment). */
-export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
+const readPage = Effect.fn("aiva.usageRecords.readPage")(function* (
+  sql: SqlClient.SqlClient,
   threadId: string,
   after: number,
   limit: number,
 ) {
-  const sql = yield* SqlClient.SqlClient;
   const threadRows = yield* sql<{ readonly payload_json: string }>`
     SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`;
   if (threadRows[0] === undefined) return yield* new NoSuchThread();
 
-  // The fields of a turn item a count reads, picked in SQLite: bodies never reach the heap.
+  // The fields of a turn item `i` a count reads, picked in SQLite: bodies never reach the heap.
   const itemColumns = sql`
-    turn_item_id AS id, type, status, run_id AS runId, provider_turn_id AS providerTurnId,
-    json_extract(payload_json, '$.messageId') AS messageId,
-    json_extract(payload_json, '$.createdBy') AS createdBy,
+    i.turn_item_id AS id, i.type, i.status, i.run_id AS runId, i.provider_turn_id AS providerTurnId,
+    json_extract(i.payload_json, '$.messageId') AS messageId,
+    json_extract(i.payload_json, '$.createdBy') AS createdBy,
     CASE
-      WHEN type = 'command_execution' AND json_extract(payload_json, '$.exitCode') IS NOT NULL
-        THEN json_extract(payload_json, '$.exitCode') <> 0
-      WHEN json_extract(payload_json, '$.outputIndicatesFailure') = 1 THEN 1
-      WHEN type = 'command_execution'
-        THEN ${outputFailedSql(sql, sql.literal("json_extract(payload_json, '$.output')"))}
+      WHEN i.type = 'command_execution' AND json_extract(i.payload_json, '$.exitCode') IS NOT NULL
+        THEN json_extract(i.payload_json, '$.exitCode') <> 0
+      WHEN json_extract(i.payload_json, '$.outputIndicatesFailure') = 1 THEN 1
+      WHEN i.type = 'command_execution'
+        THEN ${outputFailedSql(sql, sql.literal("json_extract(i.payload_json, '$.output')"))}
       ELSE 0 END AS failed,
-    CASE WHEN type = 'command_execution'
-      AND instr(json_extract(payload_json, '$.input'), 'worktree') > 0
-      THEN json_extract(payload_json, '$.input') END AS input,
-    CASE WHEN type = 'file_change' THEN (
+    CASE WHEN i.type = 'command_execution'
+      AND instr(json_extract(i.payload_json, '$.input'), 'worktree') > 0
+      THEN json_extract(i.payload_json, '$.input') END AS input,
+    CASE WHEN i.type = 'file_change' THEN (
       SELECT json_group_array(json_object('path', json_extract(c.value, '$.path'),
         'operation', json_extract(c.value, '$.operation')))
-      FROM json_each(payload_json, '$.changes') AS c) END AS changes`;
+      FROM json_each(i.payload_json, '$.changes') AS c) END AS changes`;
 
   const hasRuns =
     (yield* sql`SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId} LIMIT 1`)
@@ -174,20 +180,21 @@ export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
       WHERE thread_id = ${threadId} AND rowid > ${after} ORDER BY rowid ASC LIMIT ${limit + 1}`;
     const pageTurns = turnRows.slice(0, limit);
     const providerTurns = pageTurns.map((r) => parse(r.payload_json));
-    const turnItems =
-      (yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
-      WHERE provider_turn_id IN (SELECT value FROM json_each(${ids(providerTurns.map((t) => t.id))}))
-        AND thread_id = ${threadId}
-      ORDER BY ordinal ASC, turn_item_id ASC`).map(slimItem);
+    const turnItems = (yield* sql<ItemRow>`SELECT ${itemColumns}
+      FROM json_each(${ids(providerTurns.map((t) => t.id))}) AS pturn
+      CROSS JOIN orchestration_v2_projection_turn_items AS i ON i.provider_turn_id = pturn.value
+      WHERE i.thread_id = ${threadId}
+      ORDER BY i.ordinal ASC, i.turn_item_id ASC`).map(slimItem);
+    const nextAfterRun = turnRows.length > limit ? (pageTurns.at(-1)?.cursor ?? null) : null;
     return {
-      ...(yield* threadRecords(sql, threadId)),
+      ...(yield* threadRecords(sql, threadId, nextAfterRun === null)),
       thread: parse(threadRows[0].payload_json),
       runs: [],
       attempts: [],
       providerTurns,
       checkpoints: [],
       turnItems,
-      nextAfterRun: turnRows.length > limit ? (pageTurns.at(-1)?.cursor ?? null) : null,
+      nextAfterRun,
     };
   }
 
@@ -202,44 +209,63 @@ export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
     SELECT payload_json FROM orchestration_v2_projection_run_attempts
     WHERE thread_id = ${threadId} AND run_id IN (SELECT value FROM json_each(${runIds}))
     ORDER BY run_id, attempt_ordinal`).map((r) => parse(r.payload_json));
+  // Driven by the page's ids, so each read costs the page's rows, not every row of the thread.
   const providerTurns = (yield* sql<{ readonly payload_json: string }>`
-    SELECT payload_json FROM orchestration_v2_projection_provider_turns
-    WHERE thread_id = ${threadId}
-      AND run_attempt_id IN (SELECT value FROM json_each(${ids(attempts.map((a) => a.id))}))
-    ORDER BY provider_thread_id ASC, ordinal ASC`).map((r) => parse(r.payload_json));
+    SELECT turn.payload_json FROM json_each(${ids(attempts.map((a) => a.id))}) AS attempt
+    CROSS JOIN orchestration_v2_projection_provider_turns AS turn ON turn.run_attempt_id = attempt.value
+    WHERE turn.thread_id = ${threadId}
+    ORDER BY turn.provider_thread_id ASC, turn.ordinal ASC`).map((r) => parse(r.payload_json));
+  // By (thread, run) through aiva_checkpoints_thread_run_idx (readIndexes.ts).
   const checkpoints = (yield* sql<{ readonly payload_json: string }>`
     SELECT payload_json FROM orchestration_v2_projection_checkpoints
     WHERE thread_id = ${threadId} AND run_id IN (SELECT value FROM json_each(${runIds}))
     ORDER BY scope_id ASC, ordinal_within_scope ASC`).map((r) =>
     slimCheckpoint(parse(r.payload_json)),
   );
-  const turnItems =
-    (yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
-    WHERE run_id IN (SELECT value FROM json_each(${runIds})) AND thread_id = ${threadId}
-    ORDER BY ordinal ASC, turn_item_id ASC`).map(slimItem);
+  const turnItems = (yield* sql<ItemRow>`SELECT ${itemColumns}
+    FROM json_each(${runIds}) AS run
+    CROSS JOIN orchestration_v2_projection_turn_items AS i
+      ON i.thread_id = ${threadId} AND i.run_id = run.value
+    ORDER BY i.ordinal ASC, i.turn_item_id ASC`).map(slimItem);
   // A run's own message filed under another run (or none), as the full projection would show it.
   const shown = new Set(turnItems.map((i) => i.messageId).filter((m) => m !== undefined));
   const missing = runs
     .map((r) => r.userMessageId)
     .filter((m) => typeof m === "string" && !shown.has(m));
   if (missing.length > 0) {
-    const extra =
-      yield* sql<ItemRow>`SELECT ${itemColumns} FROM orchestration_v2_projection_turn_items
-      WHERE thread_id = ${threadId} AND type = 'user_message'
-        AND json_extract(payload_json, '$.messageId') IN (SELECT value FROM json_each(${ids(missing)}))
-      ORDER BY ordinal ASC, turn_item_id ASC`;
+    // The type and json_valid terms are message_ordinal_idx's own, so the read goes by message id.
+    const extra = yield* sql<ItemRow>`SELECT ${itemColumns}
+      FROM json_each(${ids(missing)}) AS message
+      CROSS JOIN orchestration_v2_projection_turn_items AS i
+        ON i.thread_id = ${threadId} AND json_extract(i.payload_json, '$.messageId') = message.value
+        AND i.type IN ('user_message', 'assistant_message') AND json_valid(i.payload_json)
+      WHERE i.type = 'user_message'
+      ORDER BY i.ordinal ASC, i.turn_item_id ASC`;
     turnItems.push(...extra.map(slimItem));
   }
+  const nextAfterRun = runRows.length > limit ? (pageRuns.at(-1)?.ordinal ?? null) : null;
   return {
-    ...(yield* threadRecords(sql, threadId)),
+    ...(yield* threadRecords(sql, threadId, nextAfterRun === null)),
     thread: parse(threadRows[0].payload_json),
     runs,
     attempts,
     providerTurns,
     checkpoints,
     turnItems,
-    nextAfterRun: runRows.length > limit ? (pageRuns.at(-1)?.ordinal ?? null) : null,
+    nextAfterRun,
   };
+});
+
+/** One page of a thread's usage records (see the module comment): one read transaction on a reader, not the writer. */
+export const usageRecordsPage = Effect.fn("aiva.usageRecordsPage")(function* (
+  threadId: string,
+  after: number,
+  limit: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql
+    .withTransaction(readPage(sql, threadId, after, limit))
+    .pipe(NodeSqliteClient.readOnly);
 });
 
 const json = (body: unknown, status = 200) =>

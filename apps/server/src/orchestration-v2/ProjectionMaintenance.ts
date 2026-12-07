@@ -14,7 +14,7 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { aivaEventRetention } from "../aiva/eventRetention.ts";
+import { aivaEventRetention, firstEventAfter } from "../aiva/eventRetention.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
   "ProjectionMaintenanceError",
@@ -563,17 +563,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         if (aiva !== null) {
           // aiva P34: a mark the previous pass left keeps up to twice the retention, so the
           // boundary is the first event younger than the retention instead.
-          const cutoff = DateTime.formatIso(
-            DateTime.subtract(now, { milliseconds: Duration.toMillis(aiva.retained) }),
-          );
-          const kept = yield* sql<{ readonly first_kept: number }>`
-            SELECT COALESCE(MIN(sequence), ${head + 1}) AS first_kept FROM orchestration_events
-            WHERE sequence > ${prunedThrough} AND occurred_at > ${cutoff}
-          `.pipe(NodeSqliteClient.readOnly);
-          const throughSequence = Math.max(
-            Math.min((kept[0]?.first_kept ?? head + 1) - 1, projected),
-            prunedThrough,
-          );
+          const cutoff = DateTime.subtract(now, { milliseconds: Duration.toMillis(aiva.retained) });
+          const firstKept = yield* firstEventAfter(sql, prunedThrough, head, cutoff);
+          const throughSequence = Math.max(Math.min(firstKept - 1, projected), prunedThrough);
           if (throughSequence > prunedThrough) {
             yield* writeMetadata(EVENT_LOG_PRUNED_THROUGH, throughSequence, now);
             deletedEventCount += yield* pruneEvents(throughSequence, head, betweenPages);

@@ -1,7 +1,7 @@
 // P34 (Aiva): indexes that keep a busy thread's reads independent of its history. The bounded window
 // and the timeline find a thread's active attempts, provider turns and checkpoints by status, which
 // without these walked every such row of the thread (thousands on a lead session). Created here, not
-// by a numbered migration, so upstream migrations can't collide with them.
+// by a numbered migration, so upstream migrations can't collide with them. AIV-793 adds two more.
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -14,6 +14,13 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     ON orchestration_v2_projection_provider_turns(thread_id, status)`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_checkpoints_thread_status_idx
     ON orchestration_v2_projection_checkpoints(thread_id, status)`;
+    // AIV-793: P36's usage pages read a page's checkpoints by run; P12's purge finds who else
+    // names a native session by its id (json_valid first, so a bad payload can't fail a write).
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_checkpoints_thread_run_idx
+    ON orchestration_v2_projection_checkpoints(thread_id, run_id)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_run_attempts_native_idx
+    ON orchestration_v2_projection_run_attempts(json_extract(payload_json, '$.nativeThreadId'))
+    WHERE json_valid(payload_json)`;
   },
   Effect.catch((cause) => Effect.logWarning("Aiva read indexes not created", { cause })),
 );

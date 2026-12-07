@@ -1,10 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
 
+import { ensureReadIndexes } from "./readIndexes.ts";
 import { MAX_FAILURE_OUTPUT, outputFailedSql, usageRecordsPage } from "./usageRecords.ts";
 
 const now = "2026-11-30T09:00:00.000Z";
@@ -116,6 +118,69 @@ describe("usage records (P36)", () => {
       const last = yield* usageRecordsPage("t", 4, 2);
       expect(last.runs.map((r) => r.id)).toEqual(["run:5"]);
       expect(last.nextAfterRun).toBeNull();
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("send provider threads on every page and sub-agents on the last (AIV-793)", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seed(3);
+      // One provider thread the thread names, one owned through one of its nodes, one of another thread's.
+      yield* sql`INSERT INTO orchestration_v2_projection_nodes (node_id, thread_id, root_node_id, kind, status, payload_json)
+        VALUES ('node:t', 't', 'node:t', 'tool_call', 'completed', '{}'), ('node:o', 'other', 'node:o', 'tool_call', 'completed', '{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, owner_node_id, provider, status, updated_at, payload_json)
+        VALUES ('pt', 't', NULL, 'codex', 'idle', ${now}, '{"id":"pt","driver":"codex","providerInstanceId":"codex"}'),
+               ('pt:owned', NULL, 'node:t', 'claudeAgent', 'idle', ${now}, '{"id":"pt:owned","driver":"claudeAgent","providerInstanceId":"claude-x"}'),
+               ('pt:other', NULL, 'node:o', 'codex', 'idle', ${now}, '{"id":"pt:other"}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json)
+        VALUES ('sa', 't', 'node:t', 'codex', 'child', 'app_owned', 'completed', ${now}, '{}')`;
+      const first = yield* usageRecordsPage("t", 0, 2);
+      const last = yield* usageRecordsPage("t", 2, 2);
+      for (const page of [first, last]) {
+        expect(page.providerThreads.map((p) => p.id).toSorted()).toEqual(["pt", "pt:owned"]);
+      }
+      expect(first).not.toHaveProperty("subagents");
+      expect(last.nextAfterRun).toBeNull();
+      expect(last.subagents).toEqual([{ childThreadId: "child" }]);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("read each page by its own runs, never every row of the thread (AIV-793)", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seed(4);
+      yield* ensureReadIndexes(sql);
+      const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+      const observe: Statement.Transformer = (statement) => {
+        statements.push(statement.compile());
+        return Effect.succeed(statement);
+      };
+      const read = (after: number) =>
+        usageRecordsPage("t", after, 2).pipe(
+          Effect.provideService(Statement.CurrentTransformer, observe),
+        );
+      yield* read(0);
+      yield* read(2);
+      const walks: Array<string> = [];
+      for (const [query, params] of statements) {
+        if (!/^\s*SELECT/i.test(query)) continue;
+        for (const { detail } of yield* sql.unsafe<{ detail: string }>(
+          `EXPLAIN QUERY PLAN ${query}`,
+          params,
+        )) {
+          // A read bounded by nothing but the thread, or a table scan, walks its history. Only the
+          // provider threads (one row per native session) are scanned, each probing its owner node.
+          if (
+            /(turn_items|provider_turns|checkpoints|nodes|run_attempts).* \(thread_id=\?\)$/.test(
+              detail,
+            ) ||
+            /^SCAN (?!pt$)\S+$/.test(detail)
+          ) {
+            walks.push(`${detail}\n  in: ${query.replace(/\s+/g, " ").trim()}`);
+          }
+        }
+      }
+      expect(walks).toEqual([]);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
