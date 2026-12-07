@@ -124,6 +124,21 @@ describe("aivaCodexThreadParams", () => {
     expect(on["features.default_mode_request_user_input"]).toBeUndefined();
   });
 
+  it("switches off update_plan, which t3 turns on, when asked, and only then (P48)", () => {
+    const off = parseAivaSettings({
+      disabledNativeTools: { codex: ["request_user_input", "update_plan"] },
+    });
+    const { config } = aivaCodexThreadParams("t1", codexParams(), off);
+    expect(config["tools.update_plan.enabled"]).toBe(false);
+    expect(config["tools.experimental_request_user_input.enabled"]).toBe(false);
+    expect(
+      aivaCodexThreadParams("t1", codexParams(), settings).config["tools.update_plan.enabled"],
+    ).toBe(true);
+    expect(
+      aivaCodexThreadParams("t1", codexParams(), null).config["tools.update_plan.enabled"],
+    ).toBe(true);
+  });
+
   it("allows native sub-agents for a listed thread", () => {
     const { config } = aivaCodexThreadParams("thread-native", codexParams(), settings);
     expect(config["agents.enabled"]).toBeUndefined();
