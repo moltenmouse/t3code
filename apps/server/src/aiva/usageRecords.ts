@@ -95,12 +95,16 @@ const threadRecords = Effect.fn("aiva.usageRecords.threadRecords")(function* (
       nativeThreadRef: p.nativeThreadRef ?? null,
     };
   };
-  // Owned through one of the thread's nodes: probed per provider thread, never a list of all its nodes.
+  // Owned through one of the thread's nodes: as upstream's projection reads them, from the few owned
+  // provider threads to their nodes, never from every node of a long thread.
   const providerThreads = (yield* sql<{ readonly payload_json: string }>`
-    SELECT pt.payload_json FROM orchestration_v2_projection_provider_threads AS pt
-    WHERE pt.thread_id = ${threadId} OR EXISTS (
-      SELECT 1 FROM orchestration_v2_projection_nodes AS n
-      WHERE n.node_id = pt.owner_node_id AND n.thread_id = ${threadId})`).map(pick);
+    SELECT payload_json FROM orchestration_v2_projection_provider_threads
+    WHERE thread_id = ${threadId} OR owner_node_id IN (
+      SELECT owner.node_id
+      FROM orchestration_v2_projection_provider_threads AS owned
+        INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+      CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id
+      WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ${threadId})`).map(pick);
   const providerSessions = (yield* sql<{ readonly payload_json: string }>`
     SELECT DISTINCT sessions.payload_json
     FROM orchestration_v2_projection_provider_sessions AS sessions

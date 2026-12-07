@@ -168,13 +168,12 @@ describe("usage records (P36)", () => {
           `EXPLAIN QUERY PLAN ${query}`,
           params,
         )) {
-          // A read bounded by nothing but the thread, or a table scan, walks its history. Only the
-          // provider threads (one row per native session) are scanned, each probing its owner node.
+          // A read bounded by nothing but the thread, or a table scan, walks its history.
           if (
             /(turn_items|provider_turns|checkpoints|nodes|run_attempts).* \(thread_id=\?\)$/.test(
               detail,
             ) ||
-            /^SCAN (?!pt$)\S+$/.test(detail)
+            /^SCAN \S+$/.test(detail)
           ) {
             walks.push(`${detail}\n  in: ${query.replace(/\s+/g, " ").trim()}`);
           }

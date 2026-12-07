@@ -392,16 +392,16 @@ describe("a deleted thread's rows", () => {
         for (const [query, params] of statements) {
           if (
             !/^\s*(SELECT|DELETE)/i.test(query) ||
-            !/run_attempts|orchestration_events|receipts/.test(query)
+            !/provider_threads|run_attempts|orchestration_events|receipts/.test(query)
           )
             continue;
           for (const { detail } of yield* sql.unsafe<{ detail: string }>(
             `EXPLAIN QUERY PLAN ${query}`,
             params,
           )) {
-            // Every attempt, event or receipt of every thread.
+            // Every provider thread, attempt, event or receipt of every thread.
             if (
-              /^SCAN (a|orchestration_v2_projection_run_attempts|orchestration_events|orchestration_command_receipts)$/.test(
+              /^SCAN (pt|a|orchestration_v2_projection_(provider_threads|run_attempts)|orchestration_events|orchestration_command_receipts)$/.test(
                 detail,
               )
             )

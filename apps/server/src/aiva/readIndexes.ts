@@ -15,12 +15,19 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_checkpoints_thread_status_idx
     ON orchestration_v2_projection_checkpoints(thread_id, status)`;
     // AIV-793: P36's usage pages read a page's checkpoints by run; P12's purge finds who else
-    // names a native session by its id (json_valid first, so a bad payload can't fail a write).
+    // names a native session by its id (json_valid first, so a bad payload can't fail a write);
+    // P34's retention reads event times in sequence order from the index, not from ~3 KB rows.
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_checkpoints_thread_run_idx
     ON orchestration_v2_projection_checkpoints(thread_id, run_id)`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_run_attempts_native_idx
     ON orchestration_v2_projection_run_attempts(json_extract(payload_json, '$.nativeThreadId'))
     WHERE json_valid(payload_json)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_provider_threads_native_idx
+    ON orchestration_v2_projection_provider_threads(
+      json_extract(payload_json, '$.nativeThreadRef.nativeId'))
+    WHERE json_valid(payload_json)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_events_sequence_time_idx
+    ON orchestration_events(sequence, occurred_at)`;
   },
   Effect.catch((cause) => Effect.logWarning("Aiva read indexes not created", { cause })),
 );

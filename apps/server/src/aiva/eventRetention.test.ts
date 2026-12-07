@@ -6,42 +6,70 @@ import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { firstEventAfter } from "./eventRetention.ts";
+import { ensureReadIndexes } from "./readIndexes.ts";
 
-const at = (ms: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 7) + ms);
+const NOW = Date.UTC(2026, 11, 7, 12);
+const MINUTE = 60_000;
+
+const insert = Effect.fn(function* (sequence: number, ageMs: number) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO orchestration_events (sequence, event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json)
+    VALUES (${sequence}, ${`e${sequence}`}, 'thread', 't', ${sequence}, 'node.updated',
+      ${DateTime.formatIso(DateTime.makeUnsafe(NOW - ageMs))}, 'server', '{}', '{}')`;
+});
+
+const cutoff = (retainedMs: number) => DateTime.makeUnsafe(NOW - retainedMs);
 
 describe("event retention (P34)", () => {
-  it.effect("finds the first event after the cutoff by sequence, as a scan would (AIV-793)", () =>
+  it.effect(
+    "never prunes an event younger than the window, whatever comes after it (AIV-793)",
+    () =>
+      Effect.gen(function* () {
+        // Sol's case: one stream aged 180, 119, 122, 122 and 0 minutes, in sequence order.
+        for (const [sequence, minutes] of [
+          [1, 180],
+          [2, 119],
+          [3, 122],
+          [4, 122],
+          [5, 0],
+        ] as const) {
+          yield* insert(sequence, minutes * MINUTE);
+        }
+        const sql = yield* SqlClient.SqlClient;
+        // Two hours kept: the first event younger than that is the 119-minute one, so only 1 goes.
+        expect(yield* firstEventAfter(sql, 0, 5, cutoff(120 * MINUTE))).toBe(2);
+        expect(yield* firstEventAfter(sql, 2, 5, cutoff(120 * MINUTE))).toBe(5);
+        expect(yield* firstEventAfter(sql, 0, 5, cutoff(200 * MINUTE))).toBe(1);
+        expect(yield* firstEventAfter(sql, 0, 5, cutoff(-MINUTE))).toBe(6);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("reads event times from the index, not the events (AIV-793)", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      // 400 events a second apart, every 7th written up to 1.5 s late, and gaps where some were pruned.
-      for (let n = 1; n <= 400; n++) {
-        if (n % 13 === 0) continue;
-        const ms = n * 1000 - (n % 7 === 0 ? 1500 : 0);
-        yield* sql`INSERT INTO orchestration_events (sequence, event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json)
-          VALUES (${n}, ${`e${n}`}, 'thread', 't', ${n}, 'node.updated', ${DateTime.formatIso(at(ms))}, 'server', '{}', '{}')`;
-      }
-      let reads = 0;
-      const count: Statement.Transformer = (statement) => {
-        reads += 1;
+      yield* ensureReadIndexes(sql);
+      for (let n = 1; n <= 50; n++) yield* insert(n, (60 - n) * 5 * MINUTE);
+      const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+      const observe: Statement.Transformer = (statement) => {
+        statements.push(statement.compile());
         return Effect.succeed(statement);
       };
-      for (const after of [0, 37, 200, 399]) {
-        for (const cutoffMs of [
-          -1, 0, 500, 1000, 6500, 50_000, 199_250, 300_000, 399_999, 500_000,
-        ]) {
-          const cutoff = at(cutoffMs);
-          const [scan] = yield* sql<{ readonly first_kept: number }>`
-            SELECT COALESCE(MIN(sequence), 401) AS first_kept FROM orchestration_events
-            WHERE sequence > ${after} AND occurred_at > ${DateTime.formatIso(cutoff)}`;
-          reads = 0;
-          const found = yield* firstEventAfter(sql, after, 400, cutoff).pipe(
-            Effect.provideService(Statement.CurrentTransformer, count),
-          );
-          expect([after, cutoffMs, found]).toEqual([after, cutoffMs, scan?.first_kept]);
-          // Halving 400 sequences, then one bounded read (BEGIN/COMMIT aside).
-          expect(reads).toBeLessThanOrEqual(Math.ceil(Math.log2(400)) + 4);
-        }
+      expect(
+        yield* firstEventAfter(sql, 10, 50, cutoff(120 * MINUTE)).pipe(
+          Effect.provideService(Statement.CurrentTransformer, observe),
+        ),
+      ).toBe(37);
+      const details: Array<string> = [];
+      for (const [query, params] of statements.filter(([q]) => /orchestration_events/.test(q))) {
+        for (const { detail } of yield* sql.unsafe<{ detail: string }>(
+          `EXPLAIN QUERY PLAN ${query}`,
+          params,
+        ))
+          details.push(detail);
       }
+      expect(details).toEqual([
+        "SEARCH orchestration_events USING COVERING INDEX aiva_events_sequence_time_idx (sequence>?)",
+      ]);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

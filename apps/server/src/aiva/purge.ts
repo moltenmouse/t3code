@@ -522,13 +522,15 @@ const readNativeIds = Effect.fn("AivaPurge.readNativeIds")(function* (
   `;
   const ids = [...new Set(own.flatMap((r) => (r.id === null ? [] : [r.id])))];
   if (ids.length === 0) return [];
-  // Each id another thread (or no thread) names too; attempts by aiva_run_attempts_native_idx.
+  // Each id another thread (or no thread) names too, through aiva_provider_threads_native_idx and
+  // aiva_run_attempts_native_idx (readIndexes.ts): their json_valid terms are those indexes' own.
   const shared = yield* sql<{ id: string }>`
     SELECT own.value AS id FROM json_each(${jsonList(ids)}) AS own
     WHERE EXISTS (
         SELECT 1 FROM orchestration_v2_projection_provider_threads AS pt
-        WHERE pt.thread_id IS NOT ${threadId}
-          AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = own.value)
+        WHERE json_valid(pt.payload_json)
+          AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = own.value
+          AND pt.thread_id IS NOT ${threadId})
       OR EXISTS (
         SELECT 1 FROM orchestration_v2_projection_run_attempts AS a
         WHERE json_valid(a.payload_json)
