@@ -12,6 +12,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import type { ServerSettings } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -357,13 +358,20 @@ export const deletedThreads = Effect.fn("AivaPurge.deletedThreads")(function* ()
   `;
 });
 
+interface ThreadColumn {
+  readonly table: string;
+  readonly column: string;
+  /** Legacy (v1) streams and receipts: also keyed by kind, which their indexes lead with. */
+  readonly kind?: "thread";
+}
+
 /** Each table and column naming a thread whose rows are that thread's own. */
 const threadColumns = Effect.fn("AivaPurge.threadColumns")(function* () {
   const sql = yield* SqlClient.SqlClient;
   const tables = yield* sql<{ name: string }>`
     SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
   `;
-  const columns: Array<{ table: string; column: string }> = [];
+  const columns: Array<ThreadColumn> = [];
   for (const { name } of tables) {
     const info = yield* sql.unsafe<{ name: string }>(
       `SELECT name FROM pragma_table_info('${name.replaceAll("'", "''")}')`,
@@ -376,9 +384,13 @@ const threadColumns = Effect.fn("AivaPurge.threadColumns")(function* () {
   }
   // Legacy (v1) event streams and receipts, for threads imported from before orchestration v2.
   if (tables.some((t) => t.name === "orchestration_events"))
-    columns.push({ table: "orchestration_events", column: "stream_id" });
+    columns.push({ table: "orchestration_events", column: "stream_id", kind: "thread" });
   if (tables.some((t) => t.name === "orchestration_command_receipts"))
-    columns.push({ table: "orchestration_command_receipts", column: "aggregate_id" });
+    columns.push({
+      table: "orchestration_command_receipts",
+      column: "aggregate_id",
+      kind: "thread",
+    });
   return columns;
 });
 
@@ -386,17 +398,19 @@ const PROVIDER_SESSIONS = "orchestration_v2_projection_provider_sessions";
 
 /**
  * Deletes every row keyed by the thread, in one transaction. A provider session another thread
- * is bound to (a shared session) stays; only the thread's own binding to it goes.
+ * is bound to (a shared session) stays; only the thread's own binding to it goes. `known`: the
+ * columns as read before (the purge worker reads them once).
  */
 export const deleteThreadRows = Effect.fn("AivaPurge.deleteThreadRows")(function* (
   threadId: string,
+  known?: ReadonlyArray<ThreadColumn>,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const columns = yield* threadColumns();
+  const columns = known ?? (yield* threadColumns());
   yield* sql.withTransaction(
     Effect.forEach(
       columns,
-      ({ table, column }) =>
+      ({ table, column, kind }) =>
         table === PROVIDER_SESSIONS
           ? sql`
               DELETE FROM orchestration_v2_projection_provider_sessions
@@ -405,9 +419,10 @@ export const deleteThreadRows = Effect.fn("AivaPurge.deleteThreadRows")(function
                 WHERE thread_id <> ${threadId}
               )
             `
-          : sql.unsafe(`DELETE FROM "${table.replaceAll('"', '""')}" WHERE ${column} = ?`, [
-              threadId,
-            ]),
+          : sql.unsafe(
+              `DELETE FROM "${table.replaceAll('"', '""')}" WHERE ${kind === undefined ? "" : `aggregate_kind = '${kind}' AND `}${column} = ?`,
+              [threadId],
+            ),
       { discard: true },
     ),
   );
@@ -492,25 +507,44 @@ export function markPurged(
   );
 }
 
-/** The thread's native session ids that no other thread names. */
-export const nativeIdsOf = Effect.fn("AivaPurge.nativeIdsOf")(function* (threadId: string) {
-  const sql = yield* SqlClient.SqlClient;
-  // `mine` 1: the thread's own; 0: every other thread's.
-  const native = (mine: 0 | 1) => sql<{ id: string | null }>`
+const jsonList = (values: ReadonlyArray<string>) => JSON.stringify(values);
+
+const readNativeIds = Effect.fn("AivaPurge.readNativeIds")(function* (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+) {
+  const own = yield* sql<{ id: string | null }>`
     SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') AS id
-      FROM orchestration_v2_projection_provider_threads
-      WHERE (thread_id IS ${threadId}) = ${mine}
+      FROM orchestration_v2_projection_provider_threads WHERE thread_id = ${threadId}
     UNION
     SELECT json_extract(payload_json, '$.nativeThreadId') AS id
-      FROM orchestration_v2_projection_run_attempts
-      WHERE (thread_id IS ${threadId}) = ${mine}
+      FROM orchestration_v2_projection_run_attempts WHERE thread_id = ${threadId}
   `;
-  const ids = (rows: ReadonlyArray<{ id: string | null }>) =>
-    rows.flatMap((r) => (r.id === null ? [] : [r.id]));
-  const own = ids(yield* native(1));
-  if (own.length === 0) return [];
-  const others = new Set(ids(yield* native(0)));
-  return [...new Set(own)].filter((id) => !others.has(id));
+  const ids = [...new Set(own.flatMap((r) => (r.id === null ? [] : [r.id])))];
+  if (ids.length === 0) return [];
+  // Each id another thread (or no thread) names too, through aiva_provider_threads_native_idx and
+  // aiva_run_attempts_native_idx (readIndexes.ts): their json_valid terms are those indexes' own.
+  const shared = yield* sql<{ id: string }>`
+    SELECT own.value AS id FROM json_each(${jsonList(ids)}) AS own
+    WHERE EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_provider_threads AS pt
+        WHERE json_valid(pt.payload_json)
+          AND json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = own.value
+          AND pt.thread_id IS NOT ${threadId})
+      OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_run_attempts AS a
+        WHERE json_valid(a.payload_json)
+          AND json_extract(a.payload_json, '$.nativeThreadId') = own.value
+          AND a.thread_id IS NOT ${threadId})
+  `;
+  const others = new Set(shared.map((r) => r.id));
+  return ids.filter((id) => !others.has(id));
+});
+
+/** The thread's native session ids that no other thread names, read on a reader. */
+export const nativeIdsOf = Effect.fn("AivaPurge.nativeIdsOf")(function* (threadId: string) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql.withTransaction(readNativeIds(sql, threadId)).pipe(NodeSqliteClient.readOnly);
 });
 
 const make = Effect.gen(function* () {
@@ -519,6 +553,8 @@ const make = Effect.gen(function* () {
   const settingsService = yield* Settings.ServerSettingsService;
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
+  // The schema doesn't change while t3 runs: its thread columns are read once, by the first purge.
+  let columns: ReadonlyArray<ThreadColumn> | undefined;
 
   const purge = Effect.fn("AivaPurge.purge")(function* (thread: DeletedThread) {
     const settings = yield* settingsService.getSettings;
@@ -574,7 +610,8 @@ const make = Effect.gen(function* () {
       ...removeNativeSessions(agentHomes(settings.providerInstances, process.env, home), ids),
       ...removeProviderLogs(config.providerEventLogPath, threadId),
     ];
-    yield* deleteThreadRows(threadId);
+    columns ??= yield* threadColumns();
+    yield* deleteThreadRows(threadId, columns);
     markPurged(purgeAckDir(), threadId, ids, yield* Clock.currentTimeMillis);
     forgetWorktrees(aivaWorktreesDir(), threadId);
     const failed = files.filter((f) => f.startsWith("failed: "));

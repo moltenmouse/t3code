@@ -10,6 +10,7 @@ import { ProviderInstanceId } from "@t3tools/contracts";
 import { afterEach, assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
@@ -29,6 +30,7 @@ import {
   removeWorktree,
   worktreeKeptBecause,
 } from "./purge.ts";
+import { ensureReadIndexes } from "./readIndexes.ts";
 import { forgetWorktrees, recordedWorktrees, recordWorktree } from "./worktrees.ts";
 
 const dirs: Array<string> = [];
@@ -353,6 +355,61 @@ describe("a deleted thread's rows", () => {
       expect((yield* search)[0]?.n).toBe(0);
       expect(yield* nativeIdsOf("kept")).toEqual([KEPT, "shared-native-id"]);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "an id a node-owned provider thread names is shared; nothing is scanned (AIV-793)",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const now = "2026-11-11T10:00:00.000Z";
+        yield* ensureReadIndexes(sql);
+        yield* insert("gone", GONE, "the secret plan");
+        yield* insert("kept", KEPT, "the public plan");
+        // A provider thread owned through a node names no thread, and still isn't the deleted thread's.
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_threads (provider_thread_id, thread_id, owner_node_id, provider, status, updated_at, payload_json)
+        VALUES ('pt-owned', NULL, 'node-kept', 'claudeAgent', 'idle', ${now}, ${JSON.stringify({ nativeThreadRef: { nativeId: "owned-native-id" } })})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+        VALUES ('a-gone-1', 'gone', 'r-gone', 1, 'n', 'codex', 'pt-gone', 'completed', ${JSON.stringify({ nativeThreadId: "owned-native-id" })}),
+               ('a-gone-2', 'gone', 'r-gone', 2, 'n', 'codex', 'pt-gone', 'completed', ${JSON.stringify({ nativeThreadId: "own-attempt-id" })}),
+               ('a-gone-3', 'gone', 'r-gone-2', 1, 'n', 'codex', 'pt-gone', 'completed', ${JSON.stringify({ nativeThreadId: "own-attempt-id" })})`;
+        yield* sql`INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+        VALUES ('c-gone', 'thread', 'gone', ${now}, 1, 'accepted'), ('c-kept', 'thread', 'kept', ${now}, 2, 'accepted')`;
+
+        const statements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+        const observe: Statement.Transformer = (statement) => {
+          statements.push(statement.compile());
+          return Effect.succeed(statement);
+        };
+        const observed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(Effect.provideService(Statement.CurrentTransformer, observe));
+        expect((yield* observed(nativeIdsOf("gone"))).toSorted()).toEqual([GONE, "own-attempt-id"]);
+        yield* observed(deleteThreadRows("gone"));
+        expect(yield* count("orchestration_command_receipts", "aggregate_id", "gone")).toBe(0);
+        expect(yield* count("orchestration_command_receipts", "aggregate_id", "kept")).toBe(1);
+
+        const scans: Array<string> = [];
+        for (const [query, params] of statements) {
+          if (
+            !/^\s*(SELECT|DELETE)/i.test(query) ||
+            !/provider_threads|run_attempts|orchestration_events|receipts/.test(query)
+          )
+            continue;
+          for (const { detail } of yield* sql.unsafe<{ detail: string }>(
+            `EXPLAIN QUERY PLAN ${query}`,
+            params,
+          )) {
+            // Every provider thread, attempt, event or receipt of every thread.
+            if (
+              /^SCAN (pt|a|orchestration_v2_projection_(provider_threads|run_attempts)|orchestration_events|orchestration_command_receipts)$/.test(
+                detail,
+              )
+            )
+              scans.push(`${detail}\n  in: ${query.replace(/\s+/g, " ").trim()}`);
+          }
+        }
+        expect(scans).toEqual([]);
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 
   it.effect("a provider session another thread is bound to stays; the thread's own goes", () =>
