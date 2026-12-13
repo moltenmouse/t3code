@@ -127,6 +127,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { aivaCodexThreadParams } from "../../aiva/threadConfig.ts";
+import { CodexContextWindows, codexContextWindowConfig } from "../../aiva/codexContextWindow.ts";
 import {
   aivaThreadSettingsUpdate,
   aivaVoice,
@@ -1769,6 +1770,8 @@ function codexThreadRuntimeParams(input: {
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly reasoningEffort?: string | undefined;
+  /** P49: the thread's own `model_context_window` (aiva/codexContextWindow.ts); none: Codex's. */
+  readonly contextWindowTokens?: number | undefined;
 }): {
   readonly cwd?: string;
   readonly model?: string;
@@ -1792,6 +1795,7 @@ function codexThreadRuntimeParams(input: {
       ...(input.reasoningEffort === undefined
         ? {}
         : { model_reasoning_effort: input.reasoningEffort }),
+      ...codexContextWindowConfig(input.contextWindowTokens),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
@@ -2549,6 +2553,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Codex keeps a loaded thread's config overrides across an in-place thread/resume, and
         // fails every turn once one names a stdio MCP server the config no longer defines.
         const pinnedStdioMcpServers = new Map<string, ReadonlySet<string>>();
+        // P49: the context window each loaded thread runs with; a turn that wants another reloads it.
+        const contextWindows = new CodexContextWindows();
         const pinStdioMcpServers = (nativeThreadId: string, names: ReadonlyArray<string>) => {
           pinnedStdioMcpServers.set(
             nativeThreadId,
@@ -6053,6 +6059,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const closing = threadClosings.get(payload.threadId);
             threadClosings.delete(payload.threadId);
             pinnedStdioMcpServers.delete(payload.threadId);
+            contextWindows.unloaded(payload.threadId);
             if (closing !== undefined) yield* Deferred.succeed(closing, undefined);
           }).pipe(
             Effect.andThen(
@@ -8395,7 +8402,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 return Effect.fail(cause);
               },
             }),
-            Effect.tap(() => Effect.sync(() => pinStdioMcpServers(threadId, stdioMcpServers))),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                pinStdioMcpServers(threadId, stdioMcpServers);
+                contextWindows.resumed(
+                  threadId,
+                  params.config as Record<string, unknown> | undefined,
+                );
+              }),
+            ),
           );
         });
 
@@ -8446,21 +8461,40 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const stdioMcpServers =
               config === undefined ? undefined : codexStdioMcpServerNames(config.mcp_servers);
             const pinned = pinnedStdioMcpServers.get(threadId);
-            if (
+            const removedStdioMcpServer =
               stdioMcpServers !== undefined &&
               pinned !== undefined &&
-              [...pinned].some((name) => !stdioMcpServers.includes(name))
-            ) {
+              [...pinned].some((name) => !stdioMcpServers.includes(name));
+            // P49: a context window chosen since the thread loaded needs a fresh load too, but
+            // not over work unloading would end (its background work, or a native subagent still
+            // running after its turn ended): then the first turn after it.
+            const contextWindow = contextWindows.wanted(turnInput.modelSelection, models);
+            const changedContextWindow =
+              contextWindows.needsReload(threadId, contextWindow) &&
+              !(yield* (
+                runtime.hasPendingBackgroundWorkForThread?.(turnInput.providerThread) ??
+                Effect.succeed(false)
+              )) &&
+              ![...(yield* Ref.get(subagentThreads)).values()].some(
+                (subagent) =>
+                  subagent.task.status === "running" &&
+                  approvalOwnerCodexTurn(subagent.parentContext).owner.providerThread
+                    .nativeThreadRef?.nativeId === threadId,
+              );
+            if (removedStdioMcpServer || changedContextWindow) {
               // Only a fresh load drops the removed server's override. Like withLoadedThread,
               // resume with the thread's saved model and cwd.
+              const servers = stdioMcpServers ?? [...(pinned ?? [])];
               yield* unsubscribeNativeThread(threadId);
               pinnedStdioMcpServers.delete(threadId);
-              yield* resumeNativeThread(threadId, stdioMcpServers, {
+              contextWindows.unloaded(threadId);
+              yield* resumeNativeThread(threadId, servers, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
                   threadId: turnInput.threadId,
                   mcpSession,
-                  stdioMcpServers,
+                  stdioMcpServers: servers,
+                  contextWindowTokens: contextWindow,
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
@@ -8938,6 +8972,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       modelSelection: threadInput.modelSelection,
                       runtimePolicy: threadInput.runtimePolicy,
                       reasoningEffort: codexReasoningEffort(models, threadInput.modelSelection),
+                      contextWindowTokens: contextWindows.wanted(
+                        threadInput.modelSelection,
+                        models,
+                      ),
                     }),
                     threadSource: IdAllocator.isDelegatedTaskThread(threadInput.threadId)
                       ? "subagent"
@@ -8945,7 +8983,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   })
                   .pipe(
                     Effect.tap((response) =>
-                      Effect.sync(() => pinStdioMcpServers(response.thread.id, stdioMcpServers)),
+                      Effect.sync(() => {
+                        pinStdioMcpServers(response.thread.id, stdioMcpServers);
+                        contextWindows.started(response.thread.id, {
+                          model_context_window: contextWindows.wanted(
+                            threadInput.modelSelection,
+                            models,
+                          ),
+                        });
+                      }),
                     ),
                   ),
               ),
@@ -8980,6 +9026,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               if (appThreadId != null) appThreadByNativeThread.set(nativeThreadId, appThreadId);
               const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
+              const models =
+                adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
               const resume = resumeNativeThread(nativeThreadId, stdioMcpServers, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
@@ -8992,6 +9040,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
+                  contextWindowTokens: contextWindows.wanted(threadInput.modelSelection, models),
                 }),
               });
               // Codex resumes an active goal's turns right after the response; own them before it.
@@ -10171,6 +10220,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const stdioMcpServers = yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd);
+              const models =
+                adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
+              const contextWindow = contextWindows.wanted(threadInput.modelSelection, models);
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
@@ -10185,6 +10237,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
+                  contextWindowTokens: contextWindow,
                 }),
               });
               const response = yield* ensureInitialized.pipe(
@@ -10210,6 +10263,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
               pinStdioMcpServers(response.thread.id, stdioMcpServers);
+              contextWindows.started(response.thread.id, { model_context_window: contextWindow });
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(

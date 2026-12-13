@@ -62,6 +62,11 @@ import {
   type CodexResetCreditsSummary,
 } from "./codexUsageLimits.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  applyCodexContextWindows,
+  readCodexCatalogWindows,
+  type CodexCatalogWindows,
+} from "../aiva/codexContextWindow.ts";
 import packageJson from "../../package.json" with { type: "json" };
 const isCodexAppServerSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 
@@ -166,6 +171,8 @@ export interface CodexAppServerProviderSnapshot {
   readonly version: string | undefined;
   readonly models: ReadonlyArray<ServerProviderModel> | undefined;
   readonly serviceTier?: string | undefined;
+  /** P49: each model's context windows, from Codex's catalog (aiva/codexContextWindow.ts). */
+  readonly contextWindows?: CodexCatalogWindows | undefined;
   /** Undefined when `config/read` failed, so T3 cannot know Codex's default program. */
   readonly daybreakEnabled?: boolean | undefined;
   readonly cyberAccessProgramsUnavailable?: boolean | undefined;
@@ -813,6 +820,16 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   );
 
   const cyberAccess = Option.getOrUndefined(decodeCodexCyberAccessConfig(config));
+  // P49: read once the models are (a ChatGPT login's after Codex refreshed its catalog), so the limits are current.
+  const contextWindows = yield* withCodexDiscoveryDeadline(
+    readCodexCatalogWindows({
+      codexHome: initialize.codexHome,
+      binaryPath: input.binaryPath,
+      cwd: input.cwd,
+      environment: yield* codexProcessEnvironment(input),
+    }),
+    deadlineMs,
+  );
   return {
     account: accountResponse,
     endpoint: config ? codexCustomEndpoint(config) : undefined,
@@ -821,6 +838,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     version,
     models,
     serviceTier: config?.service_tier ?? undefined,
+    ...(contextWindows === undefined ? {} : { contextWindows }),
     daybreakEnabled: config === undefined ? undefined : cyberAccess?.daybreak === true,
     // An unread config cannot rule out an API key with the programs turned off.
     cyberAccessProgramsUnavailable:
@@ -1308,6 +1326,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       applyPreferredCodexDefaultModel,
       (models) => applyConfiguredCodexServiceTier(models, snapshot.serviceTier),
       (models) => applyConfiguredCodexCyberAccess(models, snapshot),
+      (models) => applyCodexContextWindows(models, snapshot.contextWindows),
     ),
     skills: snapshot.skills,
     slashCommands: [
