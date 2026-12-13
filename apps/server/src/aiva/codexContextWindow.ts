@@ -127,24 +127,37 @@ export function applyCodexContextWindows(
   });
 }
 
+// The latest catalog windows the probe read, by model: what a value sent is clamped to.
+let latestWindows: CodexCatalogWindows = new Map();
+
+/** Keeps the windows of the catalog the probe just read (each probe replaces the last). */
+export function rememberCodexCatalogWindows(windows: CodexCatalogWindows): void {
+  if (windows.size > 0) latestWindows = new Map(windows);
+}
+
 /**
- * The `model_context_window` a thread on this selection runs with: the chosen window when it is one the model offers
- * and not its default; none otherwise (Codex's own window for the model).
+ * The `model_context_window` a thread on this selection runs with: once the session has chosen a window, that window,
+ * its model's default included (so the window shown is the one used, whatever Codex's own config says), never more
+ * than the model's current maximum; none before any choice (Codex's own).
  */
 export function codexSelectionContextWindow(
   modelSelection: ModelSelection | undefined,
   models: ReadonlyArray<ServerProviderModel>,
+  windows: CodexCatalogWindows = latestWindows,
 ): number | undefined {
   if (modelSelection === undefined) return undefined;
-  const chosen = getModelSelectionStringOptionValue(modelSelection, CODEX_CONTEXT_WINDOW_OPTION);
+  const chosen = contextWindowTokens(
+    getModelSelectionStringOptionValue(modelSelection, CODEX_CONTEXT_WINDOW_OPTION),
+  );
   if (chosen === undefined) return undefined;
   const descriptor = models
     .find((model) => model.slug === modelSelection.model)
     ?.capabilities?.optionDescriptors?.find((d) => d.id === CODEX_CONTEXT_WINDOW_OPTION);
   if (descriptor?.type !== "select") return undefined;
-  const option = descriptor.options.find((candidate) => candidate.id === chosen);
-  if (option === undefined || option.isDefault === true) return undefined;
-  return contextWindowTokens(option.id);
+  const offered = descriptor.options.flatMap((option) => contextWindowTokens(option.id) ?? []);
+  if (offered.length === 0) return undefined;
+  const max = windows.get(modelSelection.model)?.maxContextWindow ?? Math.max(...offered);
+  return Math.min(chosen, max);
 }
 
 /** A thread config's `model_context_window` entry for a window (none: no entry, so Codex's own applies). */
@@ -250,5 +263,6 @@ export const readCodexCatalogWindows = Effect.fn("aiva.readCodexCatalogWindows")
   for (const [slug, window] of parseCodexCatalogWindows(bundled)) {
     if (!windows.has(slug)) windows.set(slug, window);
   }
+  rememberCodexCatalogWindows(windows);
   return windows;
 });

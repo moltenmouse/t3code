@@ -5,7 +5,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -780,17 +779,6 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
 
   // Optional discovery must finish before the outer timeout can discard the account result.
   const deadlineMs = spawnedAtMs + input.probeTimeoutMs - CODEX_DISCOVERY_MARGIN_MS;
-  const contextWindowsRead = yield* Effect.forkChild(
-    withCodexDiscoveryDeadline(
-      readCodexCatalogWindows({
-        codexHome: initialize.codexHome,
-        binaryPath: input.binaryPath,
-        cwd: input.cwd,
-        environment: yield* codexProcessEnvironment(input),
-      }),
-      deadlineMs,
-    ),
-  );
   const [skillsResponse, models, { config, nativeUsage, rateLimits }] = yield* Effect.all(
     [
       withCodexDiscoveryDeadline(client.request("skills/list", { cwds: [input.cwd] }), deadlineMs),
@@ -832,7 +820,16 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   );
 
   const cyberAccess = Option.getOrUndefined(decodeCodexCyberAccessConfig(config));
-  const contextWindows = yield* Fiber.join(contextWindowsRead);
+  // P49: read once the models are (a ChatGPT login's after Codex refreshed its catalog), so the limits are current.
+  const contextWindows = yield* withCodexDiscoveryDeadline(
+    readCodexCatalogWindows({
+      codexHome: initialize.codexHome,
+      binaryPath: input.binaryPath,
+      cwd: input.cwd,
+      environment: yield* codexProcessEnvironment(input),
+    }),
+    deadlineMs,
+  );
   return {
     account: accountResponse,
     endpoint: config ? codexCustomEndpoint(config) : undefined,

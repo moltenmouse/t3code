@@ -18,6 +18,7 @@ import {
   contextWindowTokens,
   parseCodexCatalogWindows,
   readCodexCatalogWindows,
+  rememberCodexCatalogWindows,
 } from "./codexContextWindow.ts";
 
 // As `codex debug models` (Codex 0.177.3) gives them: Astra 272k up to 872k, Sol 500k up to 872k, and two with no room.
@@ -114,21 +115,62 @@ describe("P49 Codex context window", () => {
     expect(applyCodexContextWindows(models, undefined)).toBe(models);
   });
 
-  it("gives a thread a window only for a non-default choice its model offers", () => {
-    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "800k"), models)).toBe(800_000);
-    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "500k"), models)).toBe(500_000);
-    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "272k"), models)).toBeUndefined();
-    expect(codexSelectionContextWindow(selection("gpt-6.3-astra"), models)).toBeUndefined();
-    // Sol's default is 500k: the same choice that is a window for Astra is Codex's own for Sol.
-    expect(codexSelectionContextWindow(selection("gpt-6.2-sol", "500k"), models)).toBeUndefined();
-    expect(codexSelectionContextWindow(selection("gpt-6.2-sol", "800k"), models)).toBe(800_000);
-    // Not offered: more than the model takes, a model without the option, an unknown model.
-    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "1m"), models)).toBeUndefined();
+  it("sends the session's chosen window, its model's default included, and none before any choice", () => {
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "800k"), models, windows)).toBe(
+      800_000,
+    );
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "500k"), models, windows)).toBe(
+      500_000,
+    );
+    // "272k (default)" chosen: sent as 272k, so a `model_context_window` in Codex's own config can't change it.
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "272k"), models, windows)).toBe(
+      272_000,
+    );
+    expect(codexSelectionContextWindow(selection("gpt-6.2-sol", "500k"), models, windows)).toBe(
+      500_000,
+    );
+    // No choice yet: Codex's own.
     expect(
-      codexSelectionContextWindow(selection("gpt-daybreak-red-latest", "800k"), models),
+      codexSelectionContextWindow(selection("gpt-6.3-astra"), models, windows),
     ).toBeUndefined();
-    expect(codexSelectionContextWindow(selection("gpt-9", "800k"), models)).toBeUndefined();
-    expect(codexSelectionContextWindow(undefined, models)).toBeUndefined();
+    // A model without the option, an unknown model, no selection.
+    expect(
+      codexSelectionContextWindow(selection("gpt-daybreak-red-latest", "800k"), models, windows),
+    ).toBeUndefined();
+    expect(
+      codexSelectionContextWindow(selection("gpt-9", "800k"), models, windows),
+    ).toBeUndefined();
+    expect(codexSelectionContextWindow(undefined, models, windows)).toBeUndefined();
+  });
+
+  it("never sends more than the model's current maximum", () => {
+    // A choice from an older, larger catalog (1M, when Astra's maximum was 1.2M) runs on today's 872k.
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "1m"), models, windows)).toBe(
+      872_000,
+    );
+    // Options made from the stale catalog still listed 1M; the current limits clamp it.
+    const stale = applyCodexContextWindows(
+      [model("gpt-6.3-astra")],
+      new Map([["gpt-6.3-astra", { contextWindow: 272_000, maxContextWindow: 1_200_000 }]]),
+    );
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "1m"), stale, windows)).toBe(
+      872_000,
+    );
+    // Without limits for the model: its largest option.
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "1m"), models, new Map())).toBe(
+      800_000,
+    );
+  });
+
+  it("clamps to the limits of the catalog the probe read last", () => {
+    rememberCodexCatalogWindows(
+      new Map([["gpt-6.3-astra", { contextWindow: 272_000, maxContextWindow: 600_000 }]]),
+    );
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "800k"), models)).toBe(600_000);
+    rememberCodexCatalogWindows(new Map());
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "800k"), models)).toBe(600_000);
+    rememberCodexCatalogWindows(windows);
+    expect(codexSelectionContextWindow(selection("gpt-6.3-astra", "800k"), models)).toBe(800_000);
   });
 
   it("puts the window in the thread's own config, and nothing for Codex's own", () => {

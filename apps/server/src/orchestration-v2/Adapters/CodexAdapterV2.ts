@@ -8466,14 +8466,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               pinned !== undefined &&
               [...pinned].some((name) => !stdioMcpServers.includes(name));
             // P49: a context window chosen since the thread loaded needs a fresh load too, but
-            // not over its background work, which unloading would end: then the next turn's.
+            // not over work unloading would end (its background work, or a native subagent still
+            // running after its turn ended): then the first turn after it.
             const contextWindow = contextWindows.wanted(turnInput.modelSelection, models);
             const changedContextWindow =
               contextWindows.needsReload(threadId, contextWindow) &&
               !(yield* (
                 runtime.hasPendingBackgroundWorkForThread?.(turnInput.providerThread) ??
                 Effect.succeed(false)
-              ));
+              )) &&
+              ![...(yield* Ref.get(subagentThreads)).values()].some(
+                (subagent) =>
+                  subagent.task.status === "running" &&
+                  approvalOwnerCodexTurn(subagent.parentContext).owner.providerThread
+                    .nativeThreadRef?.nativeId === threadId,
+              );
             if (removedStdioMcpServer || changedContextWindow) {
               // Only a fresh load drops the removed server's override. Like withLoadedThread,
               // resume with the thread's saved model and cwd.
