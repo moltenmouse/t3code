@@ -2,6 +2,17 @@ import * as DocumentText from "../../provider/DocumentText.ts";
 import { aivaClaudeQueryOptions } from "../../aiva/threadConfig.ts";
 import { aivaFullAccessApproves } from "../../aiva/approvals.ts";
 import {
+  aivaClaudeInterruptRestart,
+  aivaClaudeTokenStale,
+  aivaRememberClaudeToken,
+  aivaRenewalCancelledWorkNote,
+  aivaRequestTokenHandover,
+} from "../../aiva/oauthToken.ts";
+import {
+  cancelledRosterTaskWork,
+  mergeRestartCancelledBackgroundWork,
+} from "../RestartBackgroundNote.ts";
+import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
   toolOutputImages,
@@ -823,7 +834,9 @@ export const ClaudeProviderCapabilitiesV2 = {
     activeSteeringInterruptsTools: false,
     // A "next" steer waits in Claude Code until the compaction ends, then joins the same turn.
     activeSteeringDuringCompaction: true,
-    supportsSteeringByInterruptRestart: false,
+    get supportsSteeringByInterruptRestart() {
+      return aivaClaudeInterruptRestart();
+    },
     supportsQueuedMessages: true,
     terminalStatusQuality: "strong",
   },
@@ -13359,6 +13372,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
 
           if (message.type === "system" && message.subtype === "api_retry") {
+            // P15: a renewed account's old token refused mid-turn: restart the turn with the new one.
+            if (message.error_status === 401 && aivaClaudeTokenStale(input.query)) {
+              aivaRequestTokenHandover({
+                projectId: context.input.appThread.projectId,
+                threadId: context.input.threadId,
+                runId: context.input.runId,
+                attemptId: context.input.attemptId,
+              });
+            }
             const updatedAt = yield* DateTime.now;
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
             const retry: OrchestrationV2ProviderRetry = {
@@ -15326,6 +15348,37 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
           );
 
+        // P15: the background work a stale-token process still runs, which reopening it ends.
+        const workEndedByTokenRenewal = Effect.fnUntraced(function* (nativeThreadId: string) {
+          const existing = yield* Ref.get(queryContext);
+          if (
+            existing === null ||
+            existing.stopping ||
+            existing.nativeThreadId !== nativeThreadId ||
+            !aivaClaudeTokenStale(existing.query)
+          ) {
+            return [];
+          }
+          const roster = rosterForNativeThread(
+            yield* Ref.get(pendingBackgroundTasksByNativeThread),
+            nativeThreadId,
+          );
+          const subagents = [...(yield* Ref.get(sessionSubagentsByTaskId)).values()].filter(
+            (subagent) =>
+              subagent.task.status === "running" &&
+              !existing.subagentsFromEarlierProcesses.has(subagent),
+          );
+          return mergeRestartCancelledBackgroundWork(
+            [...roster.values()].map(cancelledRosterTaskWork),
+            subagents.map((subagent) => ({
+              kind: "subagent" as const,
+              label:
+                (subagent.task.title ?? subagent.task.prompt).trim().slice(0, 160) || "subagent",
+              id: subagent.task.id,
+            })),
+          );
+        });
+
         const openQuery = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           nativeThreadId: string,
@@ -15370,6 +15423,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
+          // P15: a process holding a token its account has since renewed is reopened with the new one,
+          // even with background work: with a revoked token it can't reach Claude at all.
+          const tokenStale =
+            existing !== null && !existing.stopping && aivaClaudeTokenStale(existing.query);
           // Continuations keep the live process regardless of selection; one the process can
           // run live still applies, so a thread that only wakes follows its model change.
           if (
@@ -15475,6 +15532,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping &&
             !replaceStaleProcess &&
+            !tokenStale &&
             existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
             canApplyClaudeSelectionLive(existing.selection, compiledSelection) &&
             (existing.selection.apiModelId === compiledSelection.apiModelId ||
@@ -15490,6 +15548,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.queryPolicyKey === queryPolicyKey &&
             !existing.stopping &&
             !replaceStaleProcess &&
+            !tokenStale &&
             existing.selection.queryIdentity === compiledSelection.queryIdentity
           ) {
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
@@ -15521,6 +15580,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             (existing.nativeThreadId === nativeThreadId ||
               existing.lastTurn?.input.threadId === turnInput.threadId) &&
             !existing.stopping &&
+            !tokenStale &&
             (yield* liveProcessRunsBackgroundWork(existing))
           ) {
             return yield* new ClaudeBackgroundWorkBlocksQueryReplacementError();
@@ -15675,6 +15735,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
                 })
                 .pipe(
+                  // P15: remember the token this process started with.
+                  Effect.tap((opened) =>
+                    Effect.sync(() => aivaRememberClaudeToken(opened, queryOptions.env)),
+                  ),
                   Effect.map((querySession) => ({ program, querySession })),
                   Effect.ensuring(Effect.suspend(() => reportStartupPhase(openPhase))),
                 ),
@@ -16024,8 +16088,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               pdfBudgets.get(nativeThreadId)!,
               persistAttachmentBudget(nativeThreadId),
             );
+            // P15: background work a stale-token process loses when it's reopened is told to this turn.
+            const renewalNote =
+              promptUuid === null
+                ? ""
+                : aivaRenewalCancelledWorkNote(yield* workEndedByTokenRenewal(nativeThreadId));
             const promptText = applyClaudePromptEffortPrefix(
-              turnInput.message.text,
+              renewalNote === ""
+                ? turnInput.message.text
+                : `${renewalNote}\n\n${turnInput.message.text}`,
               compileClaudeModelSelection(turnInput.modelSelection, modelCatalog).promptEffort,
             );
             const appContext = turnInput.appContext ?? [];
