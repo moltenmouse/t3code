@@ -275,6 +275,7 @@ import * as OrchestrationHttp from "./orchestration-v2/http.ts";
 import * as AivaVoiceHttp from "./aiva/voiceHttp.ts";
 import * as AivaPurge from "./aiva/purge.ts";
 import * as AivaTokenHandover from "./aiva/tokenHandover.ts";
+import * as AivaUsageRecords from "./aiva/usageRecords.ts";
 import * as ProjectHttp from "./project/http.ts";
 import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
@@ -998,6 +999,8 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     AivaVoiceHttp.layer,
+    // P36: the sidecar's usage count reads a thread a page of runs at a time.
+    AivaUsageRecords.layer,
     GuestHttp.layer,
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,
