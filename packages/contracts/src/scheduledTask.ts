@@ -251,6 +251,7 @@ export function scheduledTaskThreadMode(
   return task.threadMode ?? (task.threadId === null ? "new_thread" : "continue");
 }
 
+/** Aiva (P17): a run limit, as old Aiva's loops had it (1 to 500, its MaxRunsCeiling). */
 export const ScheduledTaskMaxRuns = Schema.Int.check(
   Schema.isGreaterThanOrEqualTo(1),
   Schema.isLessThanOrEqualTo(500),
@@ -280,6 +281,7 @@ export const ScheduledTask = Schema.Struct({
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   /** Shell command run before each scheduled run; the run starts only if it exits 0. */
   gateScript: Schema.optional(TrimmedNonEmptyString),
+  /** Aiva (P17): pauses after this many runs; null for no limit. */
   maxRuns: Schema.optional(Schema.NullOr(ScheduledTaskMaxRuns)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
