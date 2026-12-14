@@ -73,6 +73,8 @@ export interface McpProviderSessionConfig {
    * for agents t3 starts from here (ACP agents, OpenCode 1.x). The host's servers are in `tools`.
    */
   readonly extraEnvironment?: Readonly<Record<string, string>>;
+  /** Aiva P43: which of `tools.servers` are the host's own (`aiva.json`). */
+  readonly aivaServerNames?: ReadonlyArray<string>;
   /** The user's servers and skill switches; absent means none. */
   readonly tools?: McpProviderSessionTools;
   readonly mcpProject?:
