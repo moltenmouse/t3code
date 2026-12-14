@@ -1712,7 +1712,19 @@ const make = Effect.gen(function* () {
         // A new thread's claim carries its first message. A reused thread, or a replayed
         // claim that carried none, takes it in a command of its own.
         let accepted = claimed;
-        if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
+        // aiva P34: a replayed claim whose events were pruned (two hours with aiva.json) still
+        // carried the message, which names its run; it isn't sent again.
+        const prunedClaimMessage =
+          claimed.replayed === true &&
+          !claimed.storedEvents.some((stored) => stored.event.type === "run.created")
+            ? (yield* threads
+                .getThreadRecords(threadId, ["messages"], {
+                  messageIds: [initialMessage.messageId],
+                })
+                .pipe(Effect.mapError(mapError(input, "dispatch-message", threadId)))).messages[0]
+            : undefined;
+        if (prunedClaimMessage?.runId != null) messageWasAlreadyAccepted = true;
+        else if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
           const messageCommandId = initialMessageCommandId(input.commandId);
           const messageReceipt = yield* readReceipt(input, messageCommandId);
           messageWasAlreadyAccepted = Option.isSome(messageReceipt);
@@ -1748,6 +1760,14 @@ const make = Effect.gen(function* () {
           (stored) => stored.event.type === "run.created",
         );
         runId = runCreated?.event.type === "run.created" ? runCreated.event.payload.id : null;
+        // aiva P34: a repeat replays the events its receipt names, which pruning may have
+        // removed (two hours with aiva.json); the message still names its run.
+        if (runId === null && messageWasAlreadyAccepted) {
+          const replayed = yield* threads
+            .getThreadRecords(threadId, ["messages"], { messageIds: [initialMessage.messageId] })
+            .pipe(Effect.mapError(mapError(input, "dispatch-message", threadId)));
+          runId = replayed.messages[0]?.runId ?? null;
+        }
         if (runId === null) {
           return yield* mapError(
             input,

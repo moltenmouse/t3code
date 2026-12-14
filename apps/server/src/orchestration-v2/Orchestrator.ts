@@ -540,6 +540,12 @@ export interface OrchestratorV2Shape {
   ) => Effect.Effect<ProjectionTimelinePage, OrchestratorProjectionError>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, OrchestratorV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, OrchestratorV2Error>;
+  readonly getLatestUserTurnItemId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    { readonly turnItemId: TurnItemId | null; readonly complete: boolean },
+    OrchestratorV2Error
+  >;
   readonly getMessagesById: (
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,
@@ -2249,6 +2255,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return queue.slice(1);
   });
 
+    threadId: ThreadId,
+  ) {
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
   const getProjectionWithPendingEvents =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (
@@ -3936,6 +3945,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // (a restart, a failed turn, a wait on background work) ends once the thread can run again:
   // not after a person's Stop, a failed worktree setup, or on an account out of usage.
   const aivaReleaseHolds = Effect.fn("Orchestrator.aivaReleaseHolds")(function* (
+    threadId: ThreadId,
     options?: { readonly unlessContinuing?: boolean },
   ) {
     if (!aivaReleasesQueueHolds()) return;
@@ -20192,6 +20202,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getRunCount(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     }),
+    getLatestUserTurnItemId: Effect.fn("OrchestratorV2.getLatestUserTurnItemId")(
+      function (threadId) {
+        return projectionStore
+          .getLatestUserTurnItemId(threadId)
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      },
+    ),
     getMessagesById: Effect.fn("OrchestratorV2.getMessagesById")(function (threadId, messageIds) {
       return projectionStore
         .getMessagesById(threadId, messageIds)

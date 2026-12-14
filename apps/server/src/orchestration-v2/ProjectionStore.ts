@@ -9,6 +9,8 @@ import {
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
+
+import * as AivaReadIndexes from "../aiva/readIndexes.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -546,6 +548,7 @@ export interface ProjectionRecordFilter {
   readonly latestRunLimit?: number;
   /** Keeps the run `latestExecutedRun` picks even when `runStatuses` excludes it. Ignores `includeLatestRun`. */
   readonly includeLatestExecutedRun?: true;
+
   readonly providerTurnThreadIds?: ReadonlyArray<ProviderThreadId>;
   /** Keeps the highest-ordinal turn of the selected provider thread. */
   readonly latestProviderTurnOnly?: true;
@@ -723,13 +726,23 @@ export interface ProjectionStoreV2Shape {
     options: ProjectionTimelinePageOptions,
   ) => Effect.Effect<ProjectionTimelinePage, ProjectionStoreV2Error>;
   readonly getMessageCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /**
+   * aiva P34: the newest user message among the thread's own rows, however far back. Not
+   * `complete` when it has none and inherits a fork source's rows, which this doesn't read.
+   */
+  readonly getLatestUserTurnItemId: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    { readonly turnItemId: TurnItemId | null; readonly complete: boolean },
+    ProjectionStoreV2Error
+  >;
   /** Bytes of tool output a transcript export is sure to hold, or 0 when it can fit in `limit`. */
   readonly getTranscriptByteFloor: (
     threadId: ThreadId,
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
-  readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
@@ -2634,6 +2647,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
   ProjectionStoreV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    yield* AivaReadIndexes.ensureReadIndexes(sql);
     const digests = yield* Digest.Digest;
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
@@ -9095,7 +9109,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ${includePersistentOutput ? sql`item.inline_work_output` : sql`0`} AS persistent_output,
           CASE WHEN item.type = 'user_message' THEN json_extract(item.payload_json, '$.inputIntent') END AS input_intent,
           CASE WHEN item.type = 'user_message' THEN json_extract(item.payload_json, '$.createdBy') END AS created_by,
-          CASE WHEN item.type IN ('user_message', 'assistant_message') THEN json_extract(item.payload_json, '$.messageId') END AS message_id
+          CASE WHEN item.type IN ('user_message', 'assistant_message') THEN json_extract(item.payload_json, '$.messageId') END AS message_id,
+          run.status AS run_status
         FROM orchestration_v2_projection_turn_items AS item
         LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
         ${
@@ -9142,6 +9157,85 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
      * opened anyway counts positions from its own first row, so its caller falls back to the full
      * index wherever an answer depends on inherited rows.
      */
+    /** aiva P34: what can hide a thread's own rows, read as columns, never every run. */
+    const localTurnItemVisibility = Effect.fn("ProjectionStore.localTurnItemVisibility")(function* (
+      threadId: ThreadId,
+    ) {
+      // The status index reads only these runs; a cancelled run hides rows only if it never started.
+      const hidingRuns = (yield* sql<{
+        run_id: string;
+        status: OrchestrationV2Run["status"];
+        started_at: string | null;
+      }>`
+        SELECT run_id, status, json_extract(payload_json, '$.startedAt') AS started_at
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id = ${threadId} AND status IN ('rolled_back', 'queued', 'cancelled')`)
+        .filter((row) => row.status !== "cancelled" || row.started_at === null)
+        .map((row) => ({ id: RunId.make(row.run_id), status: row.status }));
+      const superseded = (yield* sql<{ run_id: string; root_node_id: string }>`
+        SELECT run_id, root_node_id FROM orchestration_v2_projection_run_attempts
+        WHERE thread_id = ${threadId} AND status = 'superseded'`).map((row) => ({
+        runId: RunId.make(row.run_id),
+        rootNodeId: NodeId.make(row.root_node_id),
+        status: "superseded" as const,
+      }));
+      const stopRequests =
+        superseded.length === 0
+          ? []
+          : yield* sql<{ run_id: string | null }>`
+              SELECT DISTINCT run_id FROM orchestration_v2_projection_turn_items
+              WHERE thread_id = ${threadId} AND type = 'run_interrupt_request' AND status <> 'cancelled'`;
+      const isVisible = createOrchestrationV2TurnItemVisibility({
+        runs: hidingRuns,
+        attempts: superseded,
+        items: stopRequests.map((row) => ({
+          type: "run_interrupt_request" as const,
+          runId: row.run_id === null ? null : RunId.make(row.run_id),
+          nodeId: null,
+        })),
+      });
+      return { hidingRuns, superseded, stopRequests, isVisible };
+    });
+
+    const getLatestUserTurnItemId: ProjectionStoreV2Shape["getLatestUserTurnItemId"] = Effect.fn(
+      "ProjectionStore.getLatestUserTurnItemId",
+    )(
+      function* (threadId) {
+        const { isVisible } = yield* localTurnItemVisibility(threadId);
+        const rows = yield* sql<{
+          turn_item_id: string;
+          run_id: string | null;
+          node_id: string | null;
+          input_intent: NonNullable<TimelineIndexItem["inputIntent"]> | null;
+        }>`
+          SELECT turn_item_id, run_id, node_id,
+            json_extract(payload_json, '$.inputIntent') AS input_intent
+          FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_user_message_idx
+          WHERE thread_id = ${threadId} AND type = 'user_message'
+          ORDER BY ordinal DESC, turn_item_id DESC
+          LIMIT 50`;
+        const found = rows.find((row) =>
+          isVisible({
+            type: "user_message",
+            runId: row.run_id === null ? null : RunId.make(row.run_id),
+            nodeId: row.node_id === null ? null : NodeId.make(row.node_id),
+            ...(row.input_intent === null ? {} : { inputIntent: row.input_intent }),
+          }),
+        );
+        if (found !== undefined) {
+          return { turnItemId: TurnItemId.make(found.turn_item_id), complete: true };
+        }
+        const inherits = yield* sql`
+          SELECT 1 FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId}
+            AND json_extract(payload_json, '$.forkedFrom.type') IS 'run'
+            AND json_extract(payload_json, '$.lineage.sideChat') IS NOT 1`;
+        return { turnItemId: null, complete: inherits.length === 0 };
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const openLocalTimeline = Effect.fn("ProjectionStore.openLocalTimeline")(function* (
       threadId: ThreadId,
       includePersistentOutput = false,
@@ -12524,6 +12618,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
       getRunCount: readOnReader(getRunCount),
+      getLatestUserTurnItemId: readOnReader(getLatestUserTurnItemId),
+
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       findAppOwnedTaskThreadId: readOnReader(findAppOwnedTaskThreadId),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),

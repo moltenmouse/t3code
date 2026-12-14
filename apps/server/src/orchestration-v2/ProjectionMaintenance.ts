@@ -14,6 +14,7 @@ import {
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { aivaEventRetention, firstEventAfter } from "../aiva/eventRetention.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
   "ProjectionMaintenanceError",
@@ -569,10 +570,20 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const head = bounds[0]?.sequence ?? 0;
 
         let deletedEventCount = 0;
+        const aiva = aivaEventRetention();
+        if (aiva !== null) {
+          // aiva P34: a mark the previous pass left keeps up to twice the retention, so the
+          // boundary is the first event younger than the retention instead.
           const cutoff = DateTime.subtract(now, { milliseconds: Duration.toMillis(aiva.retained) });
           const firstKept = yield* firstEventAfter(sql, prunedThrough, head, cutoff);
           const throughSequence = Math.max(Math.min(firstKept - 1, projected), prunedThrough);
+          if (throughSequence > prunedThrough) {
+            yield* writeMetadata(EVENT_LOG_PRUNED_THROUGH, throughSequence, now);
+            deletedEventCount += yield* pruneEvents(throughSequence, head, betweenPages);
+          }
+        }
         const markIsDue =
+          aiva === null &&
           mark !== undefined &&
           DateTime.toEpochMillis(now) - Date.parse(mark.updated_at) >=
             Duration.toMillis(RETAINED_EVENT_HISTORY);
@@ -584,7 +595,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           }
           deletedEventCount += yield* pruneEvents(throughSequence, head, betweenPages);
         }
-        if (mark === undefined || markIsDue) yield* writeMetadata(EVENT_LOG_PRUNE_MARK, head, now);
+        if (aiva === null && (mark === undefined || markIsDue)) {
+          yield* writeMetadata(EVENT_LOG_PRUNE_MARK, head, now);
+        }
 
         // Catches threads deleted before purging existed, and any purge a crash interrupted.
         // It runs first so the legacy prune below takes the v1 events of threads it marks.

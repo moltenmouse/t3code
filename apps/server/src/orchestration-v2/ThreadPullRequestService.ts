@@ -32,6 +32,10 @@ import { forkParked } from "../serverActivation.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
 import {
+  failedForMissingCredential,
+  makeMissingCredentialBackoff,
+} from "../aiva/missingCredential.ts";
+import {
   threadPullRequestKeysEqual,
   threadPullRequestsOf,
 } from "../sourceControl/threadPullRequests.ts";
@@ -131,6 +135,7 @@ export const make = Effect.gen(function* () {
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const pendingBackfill = new Map<ThreadId, number>();
   const noPullRequestRechecks = makeNoPullRequestRechecks();
+  const missingCredential = makeMissingCredentialBackoff();
 
   const finishBackfill = (threads: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id">>) => {
     for (const thread of threads) pendingBackfill.delete(thread.id);
@@ -243,6 +248,7 @@ export const make = Effect.gen(function* () {
           : [];
     const projects = new Map(projectShells.map((project) => [project.id, project]));
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (missingCredential.holds(nowMs)) return;
     if (request.backfill) {
       // Nothing records a lookup that found no pull request, so every start repeats this.
       // Only the most recently updated threads are read; older ones wait for their own events.
@@ -344,6 +350,7 @@ export const make = Effect.gen(function* () {
                   { cwd, branch: first.branch },
                   { refresh: request.refresh, confirmTerminal: false },
                 );
+          if (first.branch !== null) missingCredential.worked();
           if (first.branch !== null) noPullRequestRechecks.record(key, nowMs, detected !== null);
           if (detected !== null && !pullRequestMatchesProject(detected, resolvedProject)) {
             return finishBackfill(group);
@@ -500,7 +507,16 @@ export const make = Effect.gen(function* () {
               Effect.logWarning("thread branch pull request lookup failed", {
                 threadIds: group.map((thread) => thread.id),
                 cause: Cause.pretty(cause),
-              }).pipe(Effect.tap(() => Effect.sync(() => failBackfill(group)))),
+              }).pipe(
+                Effect.tap(() => Effect.sync(() => failBackfill(group))),
+                Effect.tap(() =>
+                  failedForMissingCredential(cause)
+                    ? DateTime.now.pipe(
+                        Effect.map((now) => missingCredential.failed(DateTime.toEpochMillis(now))),
+                      )
+                    : Effect.void,
+                ),
+              ),
           ),
         ),
       // Batch concurrent branch lookups into one GitHub GraphQL document.

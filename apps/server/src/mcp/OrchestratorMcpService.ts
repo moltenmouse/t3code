@@ -4235,6 +4235,7 @@ const make = Effect.gen(function* () {
       if (result.run.queueHeld === true) {
         yield* aivaRetryFailedSetup(
           { threads: threadManagement, launches: threadLaunch },
+          input.threadId,
           stableCommandId({ scope, requestKey: key, operation: "thread-send" }),
         ).pipe(
           Effect.mapError((error) =>
