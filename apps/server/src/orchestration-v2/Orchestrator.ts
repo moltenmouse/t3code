@@ -9343,7 +9343,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
-        ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+        // aiva P19/P23: a queued message or deferred steer that picked no model runs on whatever
+        // the thread is on when its turn comes (upstream marks queued ones; P23 also marks a steer
+        // that waits as a queued run, so a sub-session keeps a person's later pick).
+        ...(followsThreadSelection ||
+        (command.modelSelection === undefined &&
+          queuedRunStop === undefined &&
+          delegatedCompletion === undefined &&
+          command.notification === undefined)
+          ? { followsThreadSelection: true as const }
+          : {}),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -19025,6 +19034,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+    // aiva P19: a queue waiting on the instance the thread just left (its usage limit)
+    // starts on the new one now, ahead of anything sent after the switch. Nothing else
+    // would start it until some later turn ended.
+      (command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
+      committed.committed &&
+      committed.storedEvents.some(({ event }) => event.type === "thread.provider-switched")
+    ) {
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Failed to start the queue after a provider switch", {
             threadId: command.threadId,
             cause,
           }),
