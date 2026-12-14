@@ -253,6 +253,11 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 import { aivaInteractionMode } from "../aiva/noPlanMode.ts";
+import {
+  aivaFailsMessagesAfterFailedSetup,
+  aivaLatestExecutedRun,
+} from "../aiva/retryFailedSetup.ts";
+import {
 import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -2568,6 +2573,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     cause: unknown,
     queuedRunId?: RunId,
+    message?: string,
   ) {
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
@@ -2606,6 +2612,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : cause;
     const failure = makeProviderFailure({
       cause: failureCause,
+      message,
       code: handoffUnsupported ? "context_handoff_unsupported" : "queued_start_failed",
       class: handoffUnsupported ? "validation_error" : "unknown",
     });
@@ -2894,6 +2901,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabled || providerFailed) {
+        // aiva P27: nothing waits behind a failed worktree setup; the next message retries it.
+          worktreeMissing &&
+          failedRun?.status === "failed" &&
+          aivaFailsMessagesAfterFailedSetup()
+        ) {
+          const setupError = latestRootProviderFailure(failedRun, projection.turnItems)?.message;
+          for (const run of projection.runs) {
+            if (run.status === "queued")
+              yield* failQueuedRunStart(threadId, null, run.id, setupError);
+          }
+          return;
+        }
         // A buffered wake prompts nothing: it replays output the CLI already produced.
         const wakes =
           worktreeMissing || instanceDisabled
@@ -3851,6 +3870,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+      return;
   // A steer still pending after its run ended was never read: the provider marks one it read
   // completed, and one Stop dropped cancelled. It runs next, in its place among waiting messages.
   // A run completes before its turn-end checkpoint capture. Steers and queued turns advance when
@@ -6811,6 +6831,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (busy) {
       aivaOweMcpReset(command.threadId);
+      return;
+    }
     aivaClearOwedMcpReset(command.threadId);
     for (const session of live) {
       yield* emit(
@@ -9101,7 +9123,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const activeRun = projection.runs.find(isActiveRun);
     // Messages after failed or stopped worktree setup must wait for a worktree,
     // rather than start in the project checkout.
-    const latestRun = latestExecutedRun(projection.runs);
+    // aiva P27: a message a failed setup failed never ran past it.
+    const latestRun = aivaLatestExecutedRun(projection.runs);
     const worktreeMissingRun =
       activeRun === undefined &&
       (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
@@ -14784,7 +14807,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: { ...state.run, status: "preparing", completedAt: null },
     });
     // Messages held by this preparation follow the run again. A later run's hold stays in place.
-    const preparationOwnsQueue = latestExecutedRun(projection.runs)?.id === state.run.id;
+    const preparationOwnsQueue = aivaLatestExecutedRun(projection.runs)?.id === state.run.id; // aiva P27
     for (const run of projection.runs) {
       if (!preparationOwnsQueue || run.status !== "queued" || run.queueHeld !== true) continue;
       yield* emitEvent({
