@@ -36,6 +36,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { routineSpan, withoutRoutineSpans } from "@t3tools/shared/observability";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
+import { AivaStatusRefreshWindow, makeAivaSharedStatusRefresh } from "../aiva/sharedGitStatus.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -703,12 +704,20 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  // P32: turn ends and app refreshes from every session in a checkout share its reads.
+  const aivaSharedLocalStatus = makeAivaSharedStatusRefresh({
+    window: yield* AivaStatusRefreshWindow,
+    scope: broadcasterScope,
+    refresh: refreshLocalStatusCore,
+    currentBranch: workflow.currentBranch,
+  });
+
   const refreshLocalStatus: VcsStatusBroadcaster["Service"]["refreshLocalStatus"] = Effect.fn(
     "VcsStatusBroadcaster.refreshLocalStatus",
   )(function* (rawCwd) {
     const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
     upstreamReads.delete(cwd);
-    const local = yield* refreshLocalStatusCore(cwd);
+    const local = yield* aivaSharedLocalStatus.refresh(cwd);
     const cached = yield* getCachedStatus(cwd);
     // Divergence is local Git data; a slow forge lookup must not delay turn-end updates.
     if (cached?.remote?.value?.hasUpstream) {
@@ -928,7 +937,7 @@ export const make = Effect.gen(function* () {
           };
     if (options?.localOnly) {
       const [refs] = yield* Effect.all(
-        [workflow.readRefSnapshot(cwd), refreshLocalStatusCore(cwd)],
+        [workflow.readRefSnapshot(cwd), aivaSharedLocalStatus.refresh(cwd)],
         { concurrency: "unbounded" },
       );
       // Never cache a remote here: readers take `value: null` as "read and found no PR".
@@ -936,7 +945,7 @@ export const make = Effect.gen(function* () {
       return withRefsDigest(mergeGitStatusParts(parts.local, parts.remote), refs);
     }
     const refsBeforeLocalRead = yield* workflow.readStatusRefreshRefs(cwd);
-    yield* refreshLocalStatusCore(cwd);
+    yield* aivaSharedLocalStatus.refresh(cwd);
     const { status, refs } = yield* refreshRemoteAndLocalTotals(cwd, rawCwd, refsBeforeLocalRead);
     return withRefsDigest(
       status,
