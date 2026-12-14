@@ -365,10 +365,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "--permission-mode",
           "dontAsk",
         ],
-        { env: claudeEnvironment },
+        { env: aivaCurrentTokenEnv(claudeEnvironment) },
       );
       const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        env: claudeEnvironment,
+        env: aivaCurrentTokenEnv(claudeEnvironment),
         cwd: workingDirectory,
         shell: spawnCommand.shell,
         stdin: {
