@@ -72,6 +72,7 @@ import {
 import { makeClaudeAuth } from "../ClaudeAuth.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
+import { aivaClaudeUsageProbe } from "../../aiva/claudeUsageHome.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
@@ -161,6 +162,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         ? configDir
         : undefined,
     );
+    // P18: the probe reads usage in the instance's own folder, not the shared one.
+    const usageProbe = aivaClaudeUsageProbe({
+      instanceId,
+      config: effectiveConfig,
+      sharedHome: configDir,
+      accountConfigPath,
+      environment: processEnv,
+    });
     const stampInstanceIdentity = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
@@ -231,9 +240,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
 
     // The organization ID comes from Claude's sign-in file, which T3 reads only with usage access.
-    const readOrganizationId = usageAccess.pipe(
+    // P18: the one in the probe's own folder, where the probes read usage (upstream: the shared one).
+    const aivaProbeOrganizationId = usageAccess.pipe(
       Effect.flatMap((allowed) =>
-        allowed ? ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath) : Effect.undefined,
+        allowed
+          ? ClaudeResetCredits.readClaudeOrganizationId(usageProbe.accountConfigPath)
+          : Effect.undefined,
       ),
     );
     // Per-instance capabilities cache: keyed on binary + resolved HOME so
@@ -242,8 +254,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const lastGoodCapabilities = yield* Ref.make<ClaudeCapabilitiesProbe | undefined>(undefined);
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
-        probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
-          Effect.zipWith(readOrganizationId, (capabilities, workspaceId) => ({
+        Effect.sync(usageProbe.prepare).pipe(
+          // P46: the account's current token, not the settings' copy (AIV-744).
+          Effect.andThen(
+            Effect.suspend(() =>
+              probeClaudeCapabilities(usageProbe.config, aivaCurrentTokenEnv(processEnv), stateDir),
+            ),
+          ),
+          Effect.zipWith(aivaProbeOrganizationId, (capabilities, workspaceId) => ({
             _tag: "fresh" as const,
             capabilities:
               workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
@@ -259,7 +277,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
               Effect.flatMap((capabilities) =>
                 capabilities === undefined
                   ? Effect.fail(error)
-                  : readOrganizationId.pipe(
+                  : aivaProbeOrganizationId.pipe(
                       Effect.flatMap((workspaceId) =>
                         workspaceId === capabilities.workspaceId
                           ? Effect.succeed({
@@ -345,9 +363,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       const current = yield* readCurrentSnapshot;
       const version = current?.version ?? undefined;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      // P18: usage is read in the instance's own folder, as the full probe reads it.
+      yield* Effect.sync(usageProbe.prepare);
       const probed = yield* probeClaudeCapabilities(
-        effectiveConfig,
-        processEnv,
+        usageProbe.config,
+        aivaCurrentTokenEnv(processEnv),
         stateDir,
         "usageOnly",
       ).pipe(Effect.result);
@@ -359,7 +379,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         Boolean(capabilities.subscriptionType) &&
         !capabilities.apiKeySource &&
         !processEnv.CLAUDE_CODE_OAUTH_TOKEN?.trim();
-      const workspaceId = usesSavedOAuth ? yield* readOrganizationId : undefined;
+      const workspaceId = usesSavedOAuth ? yield* aivaProbeOrganizationId : undefined;
       const auth =
         capabilities.email || workspaceId
           ? {
