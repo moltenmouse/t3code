@@ -16,6 +16,7 @@ import {
   type UsageSummaryInput,
   UsageReadError,
 } from "@t3tools/contracts";
+import { aivaUsageAccessAllowed } from "../aiva/noSecurityUx.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -700,8 +701,9 @@ export const make = Effect.gen(function* () {
         ([, instance]) =>
           resolveProviderInstanceEnabled(instance) &&
           (access === "allowed"
-            ? instance.usageAccess === "allowed"
-            : instance.usageAccess === undefined),
+            ? aivaUsageAccessAllowed(instance.usageAccess)
+            : // Aiva: with aiva.json an unanswered agent is allowed, so nobody is asked.
+              instance.usageAccess === undefined && !aivaUsageAccessAllowed(undefined)),
       ),
       Effect.fnUntraced(function* ([id, instance]) {
         const instanceConfig: ProviderUsageInstance<Config> = {
@@ -770,7 +772,7 @@ export const make = Effect.gen(function* () {
       Object.values(settings.providerInstances).filter(
         (instance) =>
           instance.driver === "grok" &&
-          instance.usageAccess === "allowed" &&
+          aivaUsageAccessAllowed(instance.usageAccess) &&
           grokInstanceEnabled(instance),
       ),
       (instance) =>

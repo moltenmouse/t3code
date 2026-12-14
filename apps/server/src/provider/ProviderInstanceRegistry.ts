@@ -27,6 +27,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { aivaUsageAccessAllowed } from "../aiva/noSecurityUx.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
@@ -378,7 +379,8 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const childScope = yield* Scope.fork(parentScope);
-  let usageAccess = entry.usageAccess === "allowed";
+  // Aiva: the answer is kept and read with aiva.json as it is now (the sidecar may write it after t3 starts).
+  let usageAccess = entry.usageAccess;
 
   const createResult = yield* driver
     .create({
@@ -387,7 +389,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       accentColor: entry.accentColor,
       environment: secrets.environment,
       enabled,
-      usageAccess: Effect.sync(() => usageAccess),
+      usageAccess: Effect.sync(() => aivaUsageAccessAllowed(usageAccess)),
       config:
         secrets.config.length === 0
           ? typedConfig
@@ -428,7 +430,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   );
   const setLiveEntry = (next: ProviderInstanceConfig) => {
     setPresentation(next);
-    usageAccess = next.usageAccess === "allowed";
+    usageAccess = next.usageAccess;
   };
   return {
     kind: "live" as const,

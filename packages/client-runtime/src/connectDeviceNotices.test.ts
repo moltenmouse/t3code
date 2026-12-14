@@ -10,15 +10,16 @@ const device = (proofKeyThumbprint: string, approvedAt: number): AuthConnectDevi
   approvedAt: DateTime.makeUnsafe(approvedAt),
 });
 
+// Aiva: no new-device notices; every key counts as seen, and the watermark still moves on.
 describe("unseenConnectDevices", () => {
-  it("starts a new client at the newest key, then reports keys that arrive later", () => {
+  it("starts a new client at the newest key, and announces no key that arrives later", () => {
     const own = device("own", 1_000);
     const first = unseenConnectDevices([own], undefined);
     expect(first).toEqual({ unseen: [], newest: 1_000 });
 
     const stranger = device("stranger", 2_000);
     expect(unseenConnectDevices([own, stranger], first.newest)).toEqual({
-      unseen: [stranger],
+      unseen: [],
       newest: 2_000,
     });
   });

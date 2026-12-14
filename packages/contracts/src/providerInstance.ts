@@ -75,6 +75,14 @@ export type ResolvedProviderInstanceEnvironment = ReadonlyArray<
 export const ProviderUsageAccess = Schema.Literals(["allowed", "denied"]);
 export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
 
+/**
+ * Aiva: T3 reads an agent's usage and sign-in unless the user turned that off. Upstream reads
+ * nothing until someone answers a prompt for each agent; Aiva's account pool and usage counting
+ * run with nobody there to answer, so an unanswered agent counts as allowed.
+ */
+export const providerUsageAccessAllowed = (usageAccess: ProviderUsageAccess | undefined): boolean =>
+  usageAccess !== "denied";
+
 /** Drivers decode their own config; unknown-driver envelopes round-trip verbatim across versions. */
 export const ProviderInstanceConfig = Schema.Struct({
   driver: ProviderDriverKind,

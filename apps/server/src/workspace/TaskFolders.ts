@@ -40,6 +40,7 @@ import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
+import { aivaProjectCommandsForEveryAgent } from "../aiva/noSecurityUx.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -326,6 +327,8 @@ export const projectCommandsForAgent = (
 ): ProjectCommands => {
   const link = projectCommandsForLink(origin);
   if (link !== "permitted") return link;
+  // Aiva: with aiva.json an agent's thread mode doesn't hold the project's commands for a person.
+  if (aivaProjectCommandsForEveryAgent()) return link;
   return modes.runtimeMode === "full-access" &&
     !isRuntimeModeAbove(modes.runtimeMode, maxRuntimeMode) &&
     modes.interactionMode === "default"
