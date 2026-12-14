@@ -47,6 +47,7 @@ import type * as ProviderSessionManager from "../ProviderSessionManager.ts";
 import * as ProviderTurnStartServiceTestkit from "../ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../runtimeLayer.ts";
 import * as RuntimePolicy from "../RuntimePolicy.ts";
+import { aivaInteractionMode } from "../../aiva/noPlanMode.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as CommandOutputRecorder from "./CommandOutputRecorder.ts";
 import {
@@ -300,7 +301,8 @@ export function layerWithRegistry<Error>(
         resolve: (input) =>
           Effect.succeed({
             runtimeMode: input.thread.runtimeMode,
-            interactionMode: input.thread.interactionMode,
+            // Aiva P25: as production's policy (RuntimePolicy.layerFromProjectStore) resolves it.
+            interactionMode: aivaInteractionMode(input.thread.interactionMode),
             cwd: input.thread.worktreePath ?? workspace,
           }),
       };

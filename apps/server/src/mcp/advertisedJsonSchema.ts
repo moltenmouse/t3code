@@ -1,6 +1,7 @@
 import * as Predicate from "effect/Predicate";
 import * as SchemaAST from "effect/SchemaAST";
 import { Tool } from "effect/ai";
+import { aivaWithoutInteractionModeArgument } from "../aiva/noPlanMode.ts";
 
 declare module "effect/Schema" {
   namespace Annotations {
@@ -147,7 +148,7 @@ const compact = (
  * properties lose their `null` branch unless annotated `advertiseNull`. Tagged unions become one
  * object, array-or-object maps the object map. Decoding still uses the full schema.
  */
-export const advertisedJsonSchema = (tool: Tool.Any) => {
+export const advertisedJsonSchema = (tool: Tool.Any, options?: { readonly decoding?: boolean }) => {
   const parameters = tool.parametersSchema.ast;
   const keepsNull = new Set(
     SchemaAST.isObjects(parameters)
@@ -156,7 +157,9 @@ export const advertisedJsonSchema = (tool: Tool.Any) => {
           .map((property) => String(property.name))
       : [],
   );
-  return compact(Tool.getJsonSchema(tool), false, keepsNull) as ReturnType<
+  const schema = compact(Tool.getJsonSchema(tool), false, keepsNull) as ReturnType<
     typeof Tool.getJsonSchema
   >;
+  // aiva P25: agents aren't offered interactionMode; a call that still sends one runs as default.
+  return options?.decoding === true ? schema : aivaWithoutInteractionModeArgument(schema);
 };
