@@ -19,6 +19,7 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import { aivaRemoteWorkspace } from "../aiva/delegation.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -294,6 +295,7 @@ const make = Effect.gen(function* () {
       }
       const parentNodeId = parentRun.rootNodeId;
       const { target } = input;
+      // aiva P5: a worktree from the base commit the sidecar sent there first, when it did.
       const remoteWorkspace = aivaRemoteWorkspace(input.isolation, input.clientRequestId);
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.

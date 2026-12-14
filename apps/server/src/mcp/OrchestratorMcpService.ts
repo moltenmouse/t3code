@@ -72,6 +72,7 @@ import {
   liveQuestionRequestIds,
   SECRET_REQUEST_UNSAVED_NOTE,
 } from "@t3tools/contracts";
+import { aivaDelegationWorkspace } from "../aiva/delegation.ts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -3379,9 +3380,10 @@ const make = Effect.gen(function* () {
               Effect.map((resolved) => resolved.commitSha === base.commitSha),
               Effect.orElseSucceed(() => false),
             ));
-        workspaceStrategy = {
+        // Aiva P5: the sidecar's worktree options start from the commit (it records the base).
+        const aivaCommitStrategy = {
           type: "worktree",
-          baseRef: branchAtBase ? branch : base.commitSha,
+          baseRef: base.commitSha,
           startFromOrigin: false,
         } as const;
         const aivaStrategy = aivaDelegationWorkspace(
