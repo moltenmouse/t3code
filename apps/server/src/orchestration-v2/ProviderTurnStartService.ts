@@ -91,6 +91,7 @@ import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2M
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { aivaSettleOwedMcpReset } from "../aiva/mcpReset.ts";
 import { aivaFailsUnstartedRuns, aivaFailUnstartedRun } from "../aiva/startFailure.ts";
+import { aivaTurnNote } from "../aiva/turnNote.ts";
 import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
@@ -2762,7 +2763,11 @@ export const layer: Layer.Layer<
         budget,
       } = handoffContext;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
+      // Aiva P47: what's still open in the session, given with a turn that sends a prompt (not a native resume).
+      const aivaNote =
+        slashCommand || manualResume ? "" : yield* aivaTurnNote(projection.thread.id);
       const carriesPendingContext =
+        aivaNote !== "" ||
         effectiveHandoffs.length > 0 ||
         retryHandoff.handoffs.length > 0 ||
         retryHandoff.attachments.length > 0 ||
@@ -3054,7 +3059,12 @@ export const layer: Layer.Layer<
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, restartNote]
+          const context = [
+            compact || turnInput.resume ? "" : aivaNote,
+            delivery.context,
+            sideChatContext,
+            restartNote,
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
