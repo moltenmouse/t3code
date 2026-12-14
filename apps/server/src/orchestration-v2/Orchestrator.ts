@@ -122,6 +122,7 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import { aivaCreatedAt, aivaHistoryEvents, takeAivaImportExtras } from "../aiva/importHistory.ts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -4495,6 +4496,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled
         ? command.group
         : undefined;
+    // P20: a moved session's age, parent and recent history.
+    const aivaExtras =
+      command.importedNativeThread === undefined ? null : takeAivaImportExtras(command.threadId);
+    const aivaParent =
+      aivaExtras?.parentThreadId == null
+        : yield* projectionStore.getThread(ThreadId.make(aivaExtras.parentThreadId)).pipe(
+            Effect.map((parent) => (parent.deletedAt === null ? parent : null)),
+            Effect.orElseSucceed(() => null),
+          );
+    const createdAt = aivaCreatedAt(aivaExtras, now);
     const thread: OrchestrationV2AppThread = {
       createdBy: command.createdBy,
       creationSource: command.creationSource,
@@ -4525,7 +4536,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
       },
       forkedFrom: null,
-      createdAt: now,
+      createdAt,
       updatedAt: now,
       archivedAt: null,
       settledOverride: null,
@@ -4543,6 +4554,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: thread,
     });
+    if (aivaExtras !== null && aivaExtras.history.length > 0) {
+      const history = aivaHistoryEvents(command.threadId, aivaExtras, createdAt);
+      yield* Ref.update(events, (existing) => [...existing, ...history]);
+    }
     if (command.importedNativeThread !== undefined) {
       const providerThreadId = nativeImportProviderThreadId(
         command.modelSelection.instanceId,
