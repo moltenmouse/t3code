@@ -262,6 +262,7 @@ import {
   staleBufferedWakes,
   stoppedSinceLastStart,
 } from "../aiva/queueHolds.ts";
+import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
 import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -2926,7 +2927,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? failedRun.id
           : options?.failedRunId;
       const failureClass =
-        failedRun && failedRunId !== undefined && failedRun.id === failedRunId
+        failedRun &&
+        failedRunId !== undefined &&
+        failedRun.id === failedRunId &&
+        // aiva P31: a run that failed before it started isn't the provider failing.
+        !aivaFailedBeforeStart(failedRun, projection.turnItems)
           ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
           : undefined;
       const worktreeMissing =
