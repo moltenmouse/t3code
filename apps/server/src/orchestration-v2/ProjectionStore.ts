@@ -6257,7 +6257,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 ),
               }
             : sourceWindow,
-        );
+        ).pipe(Effect.catchIf(isProjectionStoreThreadNotFoundError, () => Effect.succeed(null)));
         return {
           ...projection,
           visibleTurnItems: buildVisibleTurnItems({
