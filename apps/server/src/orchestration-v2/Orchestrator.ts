@@ -11124,10 +11124,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
+      // Aiva P8: a forked child gets a pending fork transfer from the parent's latest stable run,
       // exactly as `thread.fork` makes; its first message (below) picks it up. The parent's own
       // native history is untouched; a parent with no finished run gives an ordinary subagent.
+      if (command.forkContext === true) {
+        const sourceRun = runForSourcePoint(
+          { ...parentProjection, checkpoints: [] },
+          { type: "latest_stable" },
+        );
+        if (sourceRun !== null) {
+          const transferId = yield* mapDispatchError(command)(
+            idAllocator.allocate.contextTransfer({
+              sourceThreadId: command.parentThreadId,
+              targetThreadId: childThreadId,
+              type: "fork",
+            }),
+          );
+          const { transfer } = yield* threadForkService
+            .plan({
+              sourceProjection: parentProjection,
+              sourceRun,
+              sourceProviderThread: providerThreadForRun(parentProjection, sourceRun),
+              sourceTokenUsage: providerTurnForRun(parentProjection, sourceRun)?.tokenUsage,
+              canonicalSourcePoint: contextSourcePointForRun(parentProjection, sourceRun),
+              transferId,
+              targetThreadId: childThreadId,
+              createdBy: command.createdBy,
+              creationSource: command.creationSource,
+              createdAt: now,
+            })
+            type: "context-transfer.created",
+            threadId: childThreadId,
             providerInstanceId:
               transfer.sourceProviderInstanceId ?? command.modelSelection.instanceId,
+            payload: transfer,
+          });
+        }
+      }
+
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
