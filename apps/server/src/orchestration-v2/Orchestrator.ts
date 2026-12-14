@@ -5419,11 +5419,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         session.status !== "stopped" &&
         session.status !== "error",
     );
-    if (
-      command.type !== "thread.archive" &&
-      command.type !== "thread.settle" &&
-      liveSessions.length > 0
-    ) {
+    // Aiva P28: a caller moving a thread off a used-up account may end that work, as archive does.
+    const endsBackgroundWork =
+      command.type === "thread.archive" ||
+      command.type === "thread.settle" ||
+      ((command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
+        command.endBackgroundWork === true);
+    if (!endsBackgroundWork && liveSessions.length > 0) {
       // Detaching ends a started turn, which may never report completion. Only a workspace
       // handoff (compare-and-set or continuation) ends its own caller's turn on purpose.
       if (
