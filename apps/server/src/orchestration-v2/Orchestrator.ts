@@ -1931,6 +1931,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return driver === "codex" || driver === "claudeAgent" ? driver : undefined;
   });
 
+  // aiva P30 (AIV-639): a run queued on an account the thread has since moved off runs on the
+  // thread's account of the same driver, keeping its own model; left there, it waited out that
+  // account's usage limit. A buffered wake stays on its instance (P29 cancels it there).
+  const aivaQueuedRunSelection = Effect.fn("Orchestrator.aivaQueuedRunSelection")(function* (
+    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+    run: OrchestrationV2Run,
+  ) {
+    const selection = queuedRunModelSelection(projection, run);
+    const current = projection.thread.modelSelection.instanceId;
+    const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    if (
+      !aivaReleasesQueueHolds() ||
+      selection.instanceId === current ||
+      message === undefined ||
+      isBufferedProviderNotification(message)
+    )
+      return selection;
+    const sameDriver = yield* Effect.all([
+      providerAdapters.get(selection.instanceId),
+      providerAdapters.get(current),
+    ]).pipe(
+      Effect.map(([queued, thread]) => queued.driver === thread.driver),
+      Effect.orElseSucceed(() => false),
+    );
+    return sameDriver ? { ...selection, instanceId: current } : selection;
+  });
+
   /** Unsupported goal controls can become new objectives in native providers. */
   const ensureGoalCommandSupported = Effect.fn("Orchestrator.ensureGoalCommandSupported")(
     function* (
@@ -2871,7 +2898,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedMessage = projection.messages.find(
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const modelSelection = yield* aivaQueuedRunSelection(projection, storedQueuedRun);
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -2920,6 +2947,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // aiva P27: nothing waits behind a failed worktree setup; the next message retries it.
+        if (
           worktreeMissing &&
           failedRun?.status === "failed" &&
           aivaFailsMessagesAfterFailedSetup()
@@ -3031,7 +3059,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-      const followsCurrent = followsCurrentConversation(queuedMessage);
+      const followsCurrent =
+        followsCurrentConversation(queuedMessage) ||
+        queuedRun.providerInstanceId !== storedQueuedRun.providerInstanceId;
       const freshContext = queuedRun.freshContext === true;
       // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
       const supersededForkTransfer =
@@ -3903,6 +3933,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return;
     const projection = yield* readCommandProjection(threadId);
+    if (
       projection.thread.archivedAt !== null ||
       projection.thread.deletedAt !== null ||
       projection.runs.some(isActiveRun) ||
@@ -18669,10 +18700,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const nextInstanceId =
           nextRun === undefined
             ? projection.thread.providerInstanceId
-            : queuedRunModelSelection(projection, nextRun).instanceId;
+            : (yield* aivaQueuedRunSelection(projection, nextRun)).instanceId; // aiva P30
         // A manual start only honors a usage limit on the latest executed run.
         const latest = latestExecutedRun(runs);
-        if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {
+        if (
+          // aiva P33: Aiva's apps never resume a queue; its sidecar does, once the account has usage.
+          !(command.type === "queue.resume" && aivaResumeContinuesLimit()) &&
+          latest?.status === "failed" &&
+          latest.providerInstanceId === nextInstanceId
+        ) {
           const failure = yield* loadProjectionForCommand(
             command,
             ["turnItems", "providerSessions"],
@@ -19211,6 +19247,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // aiva P19: a queue waiting on the instance the thread just left (its usage limit)
     // starts on the new one now, ahead of anything sent after the switch. Nothing else
     // would start it until some later turn ended.
+    if (
       (command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
       committed.committed &&
       committed.storedEvents.some(({ event }) => event.type === "thread.provider-switched")
