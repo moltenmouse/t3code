@@ -1037,6 +1037,8 @@ export const layer: Layer.Layer<
         )
           ? firstHandoff
           : undefined;
+      // Aiva P16: runs up to a context reset belong to the forgotten conversation.
+      const resetBoundary = providerThread?.aivaContextResetAfterRunOrdinal ?? 0;
       const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
         handoff.status === "ready" &&
         (handoff.targetRunId === run.id ||
@@ -1047,6 +1049,7 @@ export const layer: Layer.Layer<
             projection.runs.some(
               (source) =>
                 source.id === handoff.targetRunId &&
+                source.ordinal > resetBoundary &&
                 // A settled delivery retires history of this thread: the session that took it
                 // holds it, and a fresh session starts from a full summary of the thread. That
                 // summary lacks another thread's history (a fork source, a merge-back).
@@ -1939,6 +1942,7 @@ export const layer: Layer.Layer<
         const missedRuns = projection.runs.filter(
           (source) =>
             source.ordinal < run.ordinal &&
+            source.ordinal > resetBoundary &&
             source.providerThreadId === providerThread.id &&
             (source.status === "failed" ||
               source.status === "interrupted" ||
@@ -2041,7 +2045,13 @@ export const layer: Layer.Layer<
           });
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
-          const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
+          // Aiva P16: a context reset is a boundary too; the forgotten runs stay out.
+          const upstreamBoundary = contextBoundaryOrdinal({
+            runs: projection.runs,
+            turnItems: history,
+          });
+          const boundary =
+            resetBoundary === 0 ? upstreamBoundary : Math.max(upstreamBoundary, resetBoundary + 1);
           const from = Math.max(1, boundary);
           // One kept-run predicate feeds both the stored range and the item filter below, so
           // coverage cannot claim a run the filter excludes. Seeding at `from` preserves
@@ -2771,6 +2781,9 @@ export const layer: Layer.Layer<
         ownerNodeId: providerThread.ownerNodeId,
         firstRunOrdinal: providerThread.firstRunOrdinal ?? run.ordinal,
         lastRunOrdinal: run.ordinal,
+        ...(providerThread.aivaContextResetAfterRunOrdinal === undefined
+          ? {}
+          : { aivaContextResetAfterRunOrdinal: providerThread.aivaContextResetAfterRunOrdinal }),
         handoffIds:
           portableForkFallback === undefined
             ? providerThread.handoffIds

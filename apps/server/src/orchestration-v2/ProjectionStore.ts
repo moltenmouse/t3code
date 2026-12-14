@@ -3368,7 +3368,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 first_run_ordinal = excluded.first_run_ordinal,
                 last_run_ordinal = excluded.last_run_ordinal,
                 updated_at = excluded.updated_at,
-                payload_json = excluded.payload_json
+                -- Aiva P16: adapters send whole rows that may not carry the reset boundary; keep the stored one.
+                payload_json = CASE
+                  WHEN json_extract(excluded.payload_json, '$.aivaContextResetAfterRunOrdinal') IS NULL
+                    AND json_extract(
+                      orchestration_v2_projection_provider_threads.payload_json,
+                      '$.aivaContextResetAfterRunOrdinal'
+                    ) IS NOT NULL
+                  THEN json_set(
+                    excluded.payload_json,
+                    '$.aivaContextResetAfterRunOrdinal',
+                    json_extract(
+                      orchestration_v2_projection_provider_threads.payload_json,
+                      '$.aivaContextResetAfterRunOrdinal'
+                    )
+                  )
+                  ELSE excluded.payload_json
+                END
             `);
               if (
                 event.payload.appThreadId !== null &&

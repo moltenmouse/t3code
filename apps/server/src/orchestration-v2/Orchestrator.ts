@@ -250,6 +250,7 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -788,6 +789,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.background-work.settle":
     case "thread.interrupt.unresponsive":
     case "thread.stop":
+    case "thread.context.reset":
     case "thread.handoff.update":
     case "thread.link-origin.adopt":
     case "provider.switch":
@@ -2982,6 +2984,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : undefined;
       const activeProviderThread = dispatchProviderThread(projection, queuedMessage, freshContext);
       const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
+      // aiva P16: a handoff to another provider carries nothing from before a context reset.
+      const handoffBoundary = aivaHandoffBoundary(contextBoundary, projection);
       // A run queued before a fresh run started is bound to the conversation that run left behind.
       const followsLatestContext =
         !freshContext &&
@@ -3160,13 +3164,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.filter(
               (run) =>
                 isHandoffSourceRun(run) &&
-                run.ordinal >= contextBoundary &&
+                run.ordinal >= handoffBoundary &&
                 run.ordinal > (targetLastCompletedRun?.ordinal ?? 0) &&
                 run.ordinal <= latestHandoffRun.ordinal,
             );
       const needsFullContext = deliveryProviderThread.nativeThreadRef === null;
       const legacyImportItems =
-        projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
+        projection.thread.historyOrigin === "v1_import" && handoffBoundary === 0
           ? yield* readHandoffItems(threadId, [null])
           : [];
       const handoffStrategy = needsFullContext
@@ -3225,7 +3229,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runs: projection.runs,
                 strategy: handoffStrategy,
                 items: [
-                  ...(needsFullContext && contextBoundary === 0
+                  ...(needsFullContext && handoffBoundary === 0
                     ? yield* readInheritedItems(projection.thread)
                     : []),
                   ...(needsFullContext && latestCompletedRun !== undefined
@@ -4482,6 +4486,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
+        commandId: command.commandId,
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     // Clients hide groups while the setting is off. A thread one still asks to group starts ungrouped.
@@ -6627,6 +6632,149 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  /** Old Aiva's refusal while a turn runs (SessionContextResetService). */
+  const CONTEXT_RESET_BUSY =
+    "Session has an active turn. Wait for the turn to finish before resetting context.";
+
+  // Aiva P16: old Aiva's "Reset context" (a fresh agent session; same worktree, branch and machine). The thread's
+  // provider sessions detach and its provider threads forget their native threads, so the next turn calls
+  // ensureThread on whichever row it goes to instead of resuming an old conversation. The transcript stays.
+  const dispatchThreadContextReset = Effect.fn("orchestrationV2.dispatch.threadContextReset")(
+    function* (
+      command: Extract<OrchestrationV2Command, { readonly type: "thread.context.reset" }>,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+      effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    ) {
+      const reject = (cause: string) =>
+        new OrchestratorDispatchError({
+          commandId: command.commandId,
+          cause,
+        });
+      const projection = yield* projectionStore
+        .getThreadRecords(
+          command.threadId,
+          ["runs", "runtimeRequests", "providerThreads", "providerSessions"],
+          { turnItemTypes: [] },
+        )
+      if (projection.thread.deletedAt !== null) {
+        return yield* reject(`Thread ${command.threadId} is deleted.`);
+      }
+      // A provider's own native sub-agent shares its parent's native session: there's nothing of its own to reset.
+      if (isProviderNativeSubagentThread(projection.thread)) {
+        return yield* new OrchestratorSubagentThreadReadOnlyError({
+          commandId: command.commandId,
+          threadId: command.threadId,
+        });
+      }
+      if (threadHasUnfinishedWork(projection)) return yield* reject(CONTEXT_RESET_BUSY);
+      const live = projection.providerSessions.filter(
+        (session) => session.status !== "stopped" && session.status !== "error",
+      );
+      for (const session of live) {
+        if (yield* sessionHasBackgroundWork(session, projection.providerThreads)) {
+          return yield* reject(
+            "The agent is still running background agents or commands, and a reset would end them. Wait for them to finish, or press Stop, then reset again.",
+          );
+        }
+      }
+      const reason = "Context reset.";
+      for (const session of live) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "provider-session.detached",
+          threadId: command.threadId,
+          driver: session.driver,
+          providerInstanceId: session.providerInstanceId,
+          payload: { providerSessionId: session.id, detachedAt: now, reason },
+        });
+        const pendingEffect = {
+          id: `effect:${command.commandId}:provider-session.detach:${session.id}`,
+          commandId: command.commandId,
+          threadId: command.threadId,
+          request: {
+            type: "provider-session.detach",
+            providerSessionId: session.id,
+            detail: reason,
+          },
+        } satisfies PendingOrchestrationEffectV2;
+        yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
+      }
+      // Every conversation of the thread is forgotten, not only the active row: after a scheduled fresh-session
+      // run the active row is that side conversation, and the next message goes back to the ordinary one; a
+      // provider switch back resumes that provider's row. Rows already fresh (never ran, or reset with no run
+      // since) are left as they are; with none left the detach alone is the reset.
+      const lastRun = Math.max(0, ...projection.runs.map((run) => run.ordinal));
+      const forgotten = projection.providerThreads.filter(
+        (thread) =>
+          (thread.id === projection.thread.activeProviderThreadId ||
+            (thread.appThreadId === command.threadId && thread.ownerNodeId === null)) &&
+          (thread.nativeThreadRef !== null ||
+            (thread.aivaContextResetAfterRunOrdinal ?? 0) < lastRun),
+      );
+      for (const thread of forgotten) {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "provider-thread.updated",
+          threadId: command.threadId,
+          driver: thread.driver,
+          providerInstanceId: thread.providerInstanceId,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            providerSessionId: null,
+            status: "not_loaded",
+            pendingBackgroundTasks: [],
+            contextUsage: null,
+            goal: null,
+            // Runs up to here belong to the forgotten conversation: no retry or handoff brings them back.
+            aivaContextResetAfterRunOrdinal: lastRun,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+        commandId: command.commandId,
+          commandId: command.commandId,
+        commandId: command.commandId,
+      providerInstanceId: thread.providerInstanceId,
+          events,
+        );
+      }
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const projection = yield* projectionStore
+      .getThreadRecords(
+        command.threadId,
+        ["runs", "runtimeRequests", "providerThreads", "providerSessions"],
+        { turnItemTypes: [] },
+      )
+    if (projection.thread.deletedAt !== null) {
+        commandId: command.commandId,
+    if (isProviderNativeSubagentThread(projection.thread)) {
+      return yield* new OrchestratorSubagentThreadReadOnlyError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+      });
+    }
+    const live = projection.providerSessions.filter(
+      (session) => session.status !== "stopped" && session.status !== "error",
+    );
+    for (const session of live) {
+    for (const session of live) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "provider-session.detached",
+        threadId: command.threadId,
+        driver: session.driver,
+        providerInstanceId: session.providerInstanceId,
+          id: `effect:${command.commandId}:provider-session.detach:${session.id}`,
+          commandId: command.commandId,
+          threadId: command.threadId,
+          request: {
+            type: "provider-session.detach",
+            providerSessionId: session.id,
   const dispatchThreadProjectAdoptFolder = Effect.fn(
     "orchestrationV2.dispatch.threadProjectAdoptFolder",
   )(function* (
@@ -7663,7 +7811,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           type: "provider_handoff",
         }),
       );
-      const contextBoundary = contextBoundaryOrdinal(input.projection);
+      // aiva P16: a handoff to another provider carries nothing from before a context reset.
+      const contextBoundary = aivaHandoffBoundary(
+        contextBoundaryOrdinal(input.projection),
+        input.projection,
+      );
       restartHandoff = yield* contextHandoffService
         .prepareProviderHandoff({
           threadId: input.command.threadId,
@@ -9344,6 +9496,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
     );
     const now = yield* DateTime.now;
+      yield* emit(
+        events,
+        command,
+      )({
+        threadId: command.threadId,
     if (
       !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
       projection.thread.providerInstanceId !== modelSelection.instanceId
@@ -9385,10 +9542,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
     const rootNodeId = idAllocator.derive.rootNode({ runId });
     const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
+    // aiva P16: a handoff to another provider carries nothing from before a context reset.
+    const handoffBoundary = aivaHandoffBoundary(contextBoundary, projection);
     const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
     const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
     const legacyImportItems =
-      projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
+      projection.thread.historyOrigin === "v1_import" && handoffBoundary === 0
         ? yield* readHandoffItems(command.threadId, [null])
         : [];
     const isProviderSwitch =
@@ -10145,7 +10304,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : projection.runs.filter(
             (run) =>
               isHandoffSourceRun(run) &&
-              run.ordinal >= contextBoundary &&
+              run.ordinal >= handoffBoundary &&
               run.ordinal >
                 (requiresFullProviderSwitchContext ? 0 : (targetLastCompletedRun?.ordinal ?? 0)) &&
               run.ordinal <= latestHandoffRun.ordinal,
@@ -10158,7 +10317,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerSwitchCoveredRuns.length === 0
         ? []
         : [
-            ...(providerSwitchNeedsFullContext && contextBoundary === 0
+            ...(providerSwitchNeedsFullContext && handoffBoundary === 0
               ? yield* readInheritedItems(projection.thread)
               : []),
             ...(latestCompletedRun !== undefined && providerSwitchNeedsFullContext
@@ -18189,6 +18348,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "provider-session.detach":
         yield* dispatchProviderSessionDetach(command, events, effects);
         break;
+      case "thread.context.reset":
+        yield* dispatchThreadContextReset(command, events, effects);
+        break;
+        break;
+        break;
       case "thread.project.adopt-folder":
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
@@ -18644,6 +18808,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.stop" ||
           (command.type === "run.interrupt" && command.allowAlreadySettled === true) ||
           command.type === "subagent.stop" ||
+          // Aiva P16: a thread whose context is already fresh (never ran, or reset since) has nothing to reset.
+          command.type === "thread.context.reset" ||
           // Closing a share again, or after it ended, is not an error.
           command.type === "thread.guest-share.close" ||
           command.type === "queued-run.reorder" ||
@@ -18859,6 +19025,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       );
     }
+            threadId: command.threadId,
+            cause,
+          }),
+        ),
+      );
+    }
     if (
       command.type === "notification.delivery.accept" ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
@@ -18965,6 +19137,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? dispatch
         : threadDispatch.withLock(command.sourceThreadId, dispatch);
     }
+        command.threadId,
     if (
       command.type === "thread.delete" ||
       command.type === "thread.archive" ||
