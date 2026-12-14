@@ -3511,6 +3511,9 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(GitRefName),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    // Aiva P37: a linked child of this thread, in the same project, made by a person or an app
+    // (no task on a parent run, unlike delegated_task.request, so the parent may be busy or idle).
+    parentThreadId: Schema.optional(ThreadId),
     toolOverrides: Schema.optional(ThreadToolOverrides),
     /** The group the new thread starts in. Ignored while Thread groups is off. */
     group: Schema.optional(ThreadGroup),
@@ -4489,6 +4492,8 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       attachments: Schema.Array(ChatAttachment),
     }),
   ),
+  // Aiva P37: launch it as a sub-session of this thread (thread.create's parentThreadId).
+  parentThreadId: Schema.optional(ThreadId),
 });
 export type OrchestrationV2ThreadLaunchInput = typeof OrchestrationV2ThreadLaunchInput.Type;
 

@@ -265,6 +265,7 @@ import {
 } from "../aiva/queueHolds.ts";
 import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
 import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
+import { linkedChildLineage } from "../aiva/linkedChild.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -4643,7 +4644,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
+    // Aiva P37: a linked child of an existing thread (aiva/linkedChild.ts).
+    const linked =
+      command.parentThreadId === undefined
+        ? undefined
+        : linkedChildLineage(
+            yield* projectionStore.getThread(command.parentThreadId).pipe(
+              Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+              ),
+            ),
+            command.projectId,
+          );
+    if (linked !== undefined && "refused" in linked) {
         commandId: command.commandId,
+        cause: linked.refused,
+      });
+    }
+
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     // Clients hide groups while the setting is off. A thread one still asks to group starts ungrouped.
@@ -4685,10 +4704,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
       ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
-      lineage: {
-        parentThreadId: null,
+      // P37 (linkedChild.ts): a sub-session a person made; else P20's moved session's parent.
+      lineage: linked?.lineage ?? {
+        parentThreadId: aivaParent?.id ?? null,
         relationshipToParent: null,
-        rootThreadId: command.threadId,
+        rootThreadId: aivaParent?.lineage.rootThreadId ?? command.threadId,
         ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
       },
       forkedFrom: null,
@@ -6833,6 +6853,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ["runs", "runtimeRequests", "providerThreads", "providerSessions"],
           { turnItemTypes: [] },
         )
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+          ),
+        );
       if (projection.thread.deletedAt !== null) {
         return yield* reject(`Thread ${command.threadId} is deleted.`);
       }
@@ -6912,6 +6936,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             aivaContextResetAfterRunOrdinal: lastRun,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
         commandId: command.commandId,
+              Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
           commandId: command.commandId,
         commandId: command.commandId,
     const now = yield* DateTime.now;
@@ -6934,6 +6959,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ["runs", "runtimeRequests", "providerThreads", "providerSessions"],
         { turnItemTypes: [] },
       )
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
     if (projection.thread.deletedAt !== null) {
         commandId: command.commandId,
     // A provider's own native sub-agent runs in its parent's native session: reset the parent instead.

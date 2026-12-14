@@ -73,6 +73,7 @@ import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { recordAivaWorktree } from "../aiva/worktrees.ts";
+import { sharesParentCheckout } from "../aiva/linkedChild.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 
@@ -137,6 +138,8 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  /** Aiva P37: a sub-session of this thread, made by a person (aiva/linkedChild.ts). */
+  readonly parentThreadId?: ThreadId;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
 }
@@ -601,6 +604,19 @@ const make = Effect.gen(function* () {
       });
   });
 
+  // Aiva P37: whether `threadId` works in its parent's own checkout (sharesParentCheckout); false when
+  // either thread can't be read.
+  const aivaInParentCheckout = (threadId: ThreadId, worktreePath: string) =>
+    threads.getThreadRecords(threadId, []).pipe(
+      Effect.flatMap(({ thread }) =>
+        thread.lineage.parentThreadId === null
+          ? Effect.succeed(false)
+          : threads
+              .getThreadRecords(thread.lineage.parentThreadId, [])
+              .pipe(Effect.map(({ thread: parent }) => sharesParentCheckout(worktreePath, parent))),
+      ),
+      Effect.orElseSucceed(() => false),
+    );
   const isNonGitProject: ThreadLaunchService["Service"]["isNonGitProject"] = Effect.fn(
     "ThreadLaunchService.isNonGitProject",
   )(function* (projectId) {
@@ -1183,9 +1199,12 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
+      // Aiva P37: a sub-session in its parent's own checkout doesn't set it up again (aiva/linkedChild.ts).
+      const inParentCheckout =
+        worktreePath !== null && (yield* aivaInParentCheckout(threadId, worktreePath));
       yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
-        worktreePath === null || (yield* projectCommandsNow) !== "permitted"
+        worktreePath === null || inParentCheckout || (yield* projectCommandsNow) !== "permitted"
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1680,6 +1699,9 @@ const make = Effect.gen(function* () {
                 : { importedNativeThread: input.importedNativeThread }),
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+              ...(input.parentThreadId === undefined
+                ? {}
+                : { parentThreadId: input.parentThreadId }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,

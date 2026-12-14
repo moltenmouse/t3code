@@ -3088,6 +3088,10 @@ export const layerWsRpc = (
                       runtimeMode: input.runtimeMode,
                       interactionMode: input.interactionMode,
                       workspaceStrategy,
+                      // Aiva P37: launch it as a sub-session of this thread.
+                      ...(input.parentThreadId === undefined
+                        ? {}
+                        : { parentThreadId: input.parentThreadId }),
                       ...(input.group === undefined ? {} : { group: input.group }),
                       ...(input.initialMessage === undefined
                         ? {}
