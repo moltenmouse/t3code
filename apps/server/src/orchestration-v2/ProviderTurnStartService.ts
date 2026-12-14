@@ -89,6 +89,7 @@ import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { aivaSettleOwedMcpReset } from "../aiva/mcpReset.ts";
 import {
   ContextHandoffBackgroundWorkError,
   knownProviderFailureMessage,
@@ -1499,6 +1500,20 @@ export const layer: Layer.Layer<
         checkpointScope,
         sourceOrdinalWithinScope,
       });
+      // Aiva P21: a Reset MCP asked for while the thread was busy reconnects its servers before this turn.
+      yield* aivaSettleOwedMcpReset({
+        providerSessions,
+        threadId: projection.thread.id,
+        providerSessionId,
+        providerThreads: projection.providerThreads,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("aiva.mcp-reset.settle-failed", {
+            threadId: projection.thread.id,
+            cause,
+          }),
+        ),
+      );
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
@@ -3411,6 +3426,15 @@ export const layer: Layer.Layer<
             isProviderTurnStartError(cause)
               ? cause
               : new ProviderTurnStartError({ runId: input.runId, cause }),
+          ),
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("aiva.start-failure.settle-failed", {
+                      runId: input.runId,
+                      cause,
+                    }),
+                  ),
+                ),
           ),
         ),
     );
