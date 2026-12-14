@@ -1642,7 +1642,8 @@ function appendContextHandoffId(
 }
 
 /** The provider thread a message continues: the active one, unless a fresh-session schedule run started it or it predates the latest fresh start. */
-function conversationProviderThread(
+// aiva P11: exported for voice calls (aiva/voiceHttp.ts).
+export function conversationProviderThread(
   projection: Pick<
     OrchestrationV2ThreadProjection,
     "thread" | "providerThreads" | "runs" | "turnItems"

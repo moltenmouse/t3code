@@ -137,6 +137,12 @@ import {
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { aivaCodexThreadParams } from "../../aiva/threadConfig.ts";
+import {
+  aivaThreadSettingsUpdate,
+  aivaVoice,
+  aivaVoiceAttach,
+  type AivaVoiceClaim,
+} from "../../aiva/voice.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -2214,7 +2220,9 @@ function isSensitiveCodexProtocolKey(key: string): boolean {
     normalized.endsWith("apikey") ||
     normalized.endsWith("token") ||
     normalized.endsWith("password") ||
-    normalized.endsWith("secret")
+    normalized.endsWith("secret") ||
+    // aiva P11: a realtime call's WebRTC offer and answer.
+    normalized === "sdp"
   );
 }
 
@@ -2439,6 +2447,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
+        yield* aivaVoiceAttach(client);
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
@@ -3072,12 +3081,55 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           });
         });
 
+        // P11: a root thread can take voice calls once loaded (by a turn, or resumed for a call).
+        const bindVoice = (providerThread: OrchestrationV2ProviderThread) => {
+          const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
+          if (nativeThreadId != null && providerThread.appThreadId !== null) {
+            aivaVoice.bindThread(
+              providerThread.appThreadId,
+              nativeThreadId,
+              client.raw.request,
+              (settings) => {
+                const runtimePolicy =
+                  settings.runtimePolicy as ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+                // As startNativeTurn: the user's reasoning summary, else `auto`.
+                return client
+                  .request("config/read", { cwd: runtimePolicy.cwd, includeLayers: false })
+                  .pipe(
+                    Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
+                    Effect.orElseSucceed(() => undefined),
+                    Effect.flatMap((configuredReasoningSummary) =>
+                      buildCodexTurnStartParams({
+                        nativeThreadId,
+                        codexInput: [],
+                        runtimePolicy,
+                        modelSelection: settings.modelSelection as ModelSelection,
+                        subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
+                        ...(configuredReasoningSummary === undefined
+                          ? {}
+                          : { configuredReasoningSummary }),
+                      }),
+                    ),
+                    Effect.flatMap((params) =>
+                      client.raw.request(
+                        "thread/settings/update",
+                        aivaThreadSettingsUpdate(nativeThreadId, params),
+                      ),
+                    ),
+                    Effect.asVoid,
+                  );
+              },
+            );
+          }
+        };
+
         const rememberRootProviderThread = Effect.fnUntraced(function* (
           providerThread: OrchestrationV2ProviderThread,
         ) {
           const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
           if (nativeThreadId == null) return;
           rootProviderThreads.set(nativeThreadId, providerThread);
+          bindVoice(providerThread);
           yield* emitGoalUpdate(nativeThreadId);
         });
 
@@ -6147,6 +6199,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               );
               return;
             }
+            // A voice call's hand-off: t3 starts a run for it (startTurn adopts this turn).
+            if (yield* aivaVoice.turnStarted(payload.threadId, payload.turn.id)) return;
             yield* rememberSubagentTurnStarted({
               nativeThreadId: payload.threadId,
               nativeTurnId: payload.turn.id,
@@ -9157,6 +9211,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           return true;
         });
 
+        // aiva P11: a voice call's hand-off turn becomes the voice run.
+        // P11: a turn Codex started for a voice call becomes this run's turn.
+        const adoptVoiceTurn = Effect.fn("CodexAdapterV2.adoptVoiceTurn")(function* (
+          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+          claim: AivaVoiceClaim,
+        ) {
+          const unshown =
+            "Codex worked on this in the voice call, but its turn couldn't be shown here.";
+          if (claim.type === "expired") return yield* completeGoalCommandTurn(turnInput, unshown);
+          // Never attach the call's turn to another native conversation's row, and never start it again.
+          const runNativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
+          if (runNativeThreadId !== claim.nativeThreadId) {
+            yield* claim.refuse;
+            yield* Effect.logWarning("aiva voice: a voice run is on another native thread", {
+              threadId: turnInput.threadId,
+              callNativeThreadId: claim.nativeThreadId,
+              runNativeThreadId: runNativeThreadId ?? null,
+            });
+            return yield* completeGoalCommandTurn(turnInput, unshown);
+          }
+          yield* registerRootTurn({
+            turnInput,
+            nativeTurnId: claim.nativeTurnId,
+            startedAt: yield* DateTime.now,
+          });
+          yield* claim.done;
+        });
+
         /**
          * Setting or resuming a goal starts the first goal turn with this run's
          * turn configuration (approvals, sandbox, model, plan mode), since a
@@ -9412,6 +9494,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           backgroundTasksEndWithProcess: true,
           // Idle release can beat delayed subagent resumes: Codex reports them completed between turns with no resume-expected signal.
           hasPendingBackgroundWork: Effect.gen(function* () {
+            if (aivaVoice.holds(client.raw.request)) return true;
             for (const items of (yield* Ref.get(runningCommandItemsByTurn)).values()) {
               if (items.size > 0) {
                 return true;
@@ -9437,6 +9520,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
           // Untraced: the run's event stream calls this once per provider event.
           hasPendingBackgroundWorkForThread: Effect.fnUntraced(function* (providerThread) {
+            if (aivaVoice.holdsNative(providerThread.nativeThreadRef?.nativeId)) return true;
             const contexts = [
               ...(yield* Ref.get(activeTurns)).values(),
               ...(yield* Ref.get(settledTurns)).values(),
@@ -9598,6 +9682,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
+              bindVoice(resumed);
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
@@ -9704,6 +9789,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
             return Effect.gen(function* () {
               yield* rejectIfRetired;
+              const voiceTurn = aivaVoice.claimAdoption(turnInput.message.messageId);
+              if (voiceTurn !== null) return yield* adoptVoiceTurn(turnInput, voiceTurn);
               const continuesRestartGoal =
                 nativeThreadId != null && (yield* continuesRestartLoad(turnInput, nativeThreadId));
               const projectedGoal = turnInput.providerThread.goal;
