@@ -320,6 +320,9 @@ export default defineConfig({
       NodeURL.fileURLToPath(
         new URL("./packages/shared/src/testing/providerEnv.ts", import.meta.url),
       ),
+      NodeURL.fileURLToPath(
+        new URL("./packages/shared/src/testing/aivaSettings.ts", import.meta.url),
+      ),
       NodeURL.fileURLToPath(new URL("./packages/shared/src/testing/gitEnv.ts", import.meta.url)),
     ],
     ...(isRepoRootTestRun
@@ -576,6 +579,11 @@ export default defineConfig({
         ],
         excludeFiles: legacyMockSoupAllowlist,
         rules: { "t3code/no-mock-soup-in-tests": "error" },
+      },
+      {
+        // Aiva: the fork's patch tests (apps/server/src/aiva) predate Story tests; they move over in a later sync.
+        files: ["apps/server/src/aiva/**/*.test.ts"],
+        rules: { "t3code/no-mock-soup-in-tests": "off" },
       },
       {
         files: ["apps/web/src/**", "apps/mobile/src/**", "apps/desktop/src/**"],

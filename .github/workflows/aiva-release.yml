@@ -1,0 +1,339 @@
+# Builds and publishes an Aiva release of t3: CLI archives for Linux (x64,
+# arm64), macOS (Apple silicon) and Windows (x64), SHA256SUMS and the update
+# feed files, as a GitHub release v<version>. Mirrors the CLI path of upstream's
+# release.yml / release-desktop.yml, without desktop, mobile, npm or a signing
+# certificate: the macOS build is signed ad hoc, as upstream's is without one,
+# and the Windows one isn't signed. No Intel macOS build: Node can't make t3's
+# single executable there (see release.yml). Windows is built on Linux, as
+# upstream does (cargo-xwin, and the target's Node for the executable), and
+# its archive is smoke-tested on a Windows runner. A published release is recorded in Quantify's
+# Aiva t3 pipeline (secret QUANTIFY_KEY_T3; skipped without it), by .github/scripts/quantify-release.sh,
+# a copy of moltenmouse/aiva-core's.
+name: aiva-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Aiva revision n, giving v<upstream>-aiva.<n>"
+        required: true
+        default: "1"
+      ref:
+        description: "Branch or commit to build (default: aiva)"
+        required: false
+        default: "aiva"
+  push:
+    tags:
+      - "v*-aiva.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: aiva-release
+  cancel-in-progress: false
+
+env:
+  # Installs Ubuntu packages (the arguments) on a runner whose own mirror may be unreachable.
+  # Each attempt is capped (update 90 s, install 150 s; apt requests time out after 10 s): first
+  # the runner's own mirror, unless its name doesn't resolve, then other mirrors in turn, the apt
+  # sources moved to each, skipping any whose name doesn't resolve. An `update` that fails for
+  # some sources goes on to the install. Run as `bash -c "$AIVA_APT_INSTALL" apt-install
+  # <packages>` (inline, as a dispatch may build a commit from before this script existed).
+  AIVA_APT_INSTALL: |
+    set -euo pipefail
+    opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10)
+    sources="${AIVA_APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list}"
+    try() {
+      sudo dpkg --configure -a >/dev/null 2>&1 || true
+      sudo timeout 90 apt-get "${opts[@]}" update || echo "::warning::apt-get update failed or timed out for some sources; installing from the lists it has"
+      sudo timeout 150 apt-get "${opts[@]}" install -y "$@"
+    }
+    resolves() { getent hosts "$1" >/dev/null; }
+    # The runner's own mirror: the first host its apt sources name (`URIs:` or `deb` lines, not comments).
+    own="$(grep -hE '^[[:space:]]*(URIs:|deb[[:space:]])' $sources 2>/dev/null | grep -oE 'https?://[^/ ]+' | head -n 1 | sed -E 's#https?://##' || true)"
+    if [ -n "$own" ] && resolves "$own"; then
+      try "$@" && exit 0
+      echo "::warning::$* didn't install from $own; trying other mirrors"
+    else
+      echo "::warning::${own:-The configured mirror} doesn't resolve on this runner; trying other mirrors"
+    fi
+    resolved=0
+    for mirror in http://archive.ubuntu.com/ubuntu http://mirrors.edge.kernel.org/ubuntu https://mirror.math.princeton.edu/pub/ubuntu; do
+      host="${mirror#*://}"; host="${host%%/*}"
+      if ! resolves "$host"; then
+        echo "::warning::$host doesn't resolve on this runner"
+        continue
+      fi
+      resolved=1
+      echo "Installing from $mirror instead"
+      for f in $sources; do
+        [ -f "$f" ] && sudo sed -i -E "s#https?://[^ ]+/ubuntu/?( |\$)#${mirror}/\1#g" "$f"
+      done
+      try "$@" && exit 0
+    done
+    if [ "$resolved" = 0 ]; then
+      echo "::error::No Ubuntu mirror resolves on this runner (DNS down?); try again later"
+    else
+      echo "::error::$* couldn't be installed from any Ubuntu mirror"
+    fi
+    exit 1
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      ref: ${{ steps.v.outputs.ref }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'push' && github.ref || inputs.ref }}
+      - id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            ref="${GITHUB_REF}"
+          else
+            base="$(tr -d '[:space:]' < AIVA_BASE)"
+            version="${base#v}-aiva.${{ inputs.revision }}"
+            ref="${{ inputs.ref }}"
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-aiva\.[0-9]+$ ]]; then
+            echo "Bad version: $version" >&2; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          # The one commit every job builds, the release is tagged at and Quantify records, even if
+          # the branch moves during the run.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building t3 $version from $ref"
+
+  bundle:
+    name: Build JS bundle
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+      - name: Align package versions to release version
+        run: node scripts/update-release-package-versions.ts "${{ needs.version.outputs.version }}"
+      - name: Pick bundle script
+        id: bundle_build
+        run: |
+          script="$(node -p "require('./package.json').scripts['build:desktop:bundle'] ? 'build:desktop:bundle' : 'build:desktop'")"
+          echo "script=$script" >> "$GITHUB_OUTPUT"
+      - name: Install browser secret helper build libraries
+        if: steps.bundle_build.outputs.script == 'build:desktop'
+        timeout-minutes: 20
+        run: bash -c "$AIVA_APT_INSTALL" apt-install libsecret-1-dev pkg-config
+      - name: Build JS bundle
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: vp run ${{ steps.bundle_build.outputs.script }}
+      - name: Upload JS bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-bundle
+          path: |
+            apps/server/dist
+            apps/desktop/dist-electron
+          if-no-files-found: error
+          retention-days: 1
+
+  cli:
+    name: CLI archive (${{ matrix.resource_key }})
+    needs: [version, bundle]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux
+            arch: x64
+            runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            resource_key: linux-x64
+          - platform: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            resource_key: linux-arm64
+          - platform: mac
+            arch: arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+            resource_key: darwin-arm64
+          - platform: win
+            arch: x64
+            runner: ubuntu-24.04
+            rust_target: x86_64-pc-windows-msvc
+            resource_key: win32-x64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Align package versions to release version
+        run: node scripts/update-release-package-versions.ts "${{ needs.version.outputs.version }}"
+      - name: Download JS bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: js-bundle
+          path: apps
+      - name: Install cargo-xwin
+        if: matrix.platform == 'win'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-xwin@0.23.1
+      - name: Build resource monitor
+        run: cargo ${{ matrix.platform == 'win' && 'xwin build' || 'build' }} --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
+      - name: Stage resource monitor
+        run: |
+          set -euo pipefail
+          exe="t3-resource-monitor${{ matrix.platform == 'win' && '.exe' || '' }}"
+          dir="$RUNNER_TEMP/cli-resource-monitor/${{ matrix.resource_key }}"
+          mkdir -p "$dir"
+          cp "native/resource-monitor/target/${{ matrix.rust_target }}/release/$exe" "$dir/$exe"
+      # The executable embeds the target's Node: put a checksum-verified copy
+      # where tsdown looks, as upstream's release-desktop.yml does.
+      - name: Download Windows Node.js for the CLI executable
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").engines.node')"
+          name="node-v$version-win-x64"
+          dir="$RUNNER_TEMP/node-download"
+          mkdir -p "$dir"
+          fetch=(curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --speed-limit 102400 --speed-time 30)
+          "${fetch[@]}" -o "$dir/$name.zip" "https://nodejs.org/dist/v$version/$name.zip"
+          "${fetch[@]}" -o "$dir/SHASUMS256.txt" "https://nodejs.org/dist/v$version/SHASUMS256.txt"
+          (cd "$dir" && grep " $name.zip\$" SHASUMS256.txt | sha256sum -c -)
+          dest="${XDG_CACHE_HOME:-$HOME/.cache}/tsdown/node/v$version/win-x64"
+          mkdir -p "$dest"
+          unzip -p "$dir/$name.zip" "$name/node.exe" > "$dest/node.exe"
+      - name: Install patchelf
+        if: matrix.platform == 'linux'
+        timeout-minutes: 20
+        run: command -v patchelf || bash -c "$AIVA_APT_INSTALL" apt-install patchelf
+      - name: Apply web client branding
+        run: node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+      - name: Build CLI single-executable
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: node apps/server/scripts/cli.ts build-exe --verbose ${{ matrix.platform == 'win' && '--target win-x64' || '' }}
+      - name: Build CLI archive
+        run: |
+          node scripts/build-cli-archive.ts \
+            --platform ${{ matrix.platform }} \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ needs.version.outputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+      # The Windows archive can't run here; cli-smoke-windows runs it.
+      - name: Smoke-test CLI archive
+        if: matrix.platform != 'win'
+        run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.version.outputs.version }}"
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.resource_key }}
+          path: release-cli/*
+          if-no-files-found: error
+          retention-days: 7
+
+  cli-smoke-windows:
+    name: Smoke-test the Windows CLI archive
+    needs: [version, cli]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-win32-x64
+          path: dist
+      - name: Unpack it and run t3.exe
+        shell: pwsh
+        run: |
+          $version = "${{ needs.version.outputs.version }}"
+          $stem = "t3-$version-win32-x64"
+          Expand-Archive "dist/$stem.zip" -DestinationPath smoke
+          foreach ($file in @("t3.exe", "resource-monitor/win32-x64/t3-resource-monitor.exe", "client/index.html")) {
+            if (-not (Test-Path "smoke/$stem/$file")) { throw "$stem.zip has no $file" }
+          }
+          $said = & "smoke/$stem/t3.exe" --version
+          if ($LASTEXITCODE -ne 0 -or "$said" -notmatch [regex]::Escape($version)) { throw "t3.exe --version said: $said" }
+          "t3.exe --version: $said"
+
+  release:
+    name: Publish GitHub release
+    needs: [version, cli, cli-smoke-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/scripts
+      - name: Download CLI archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums and update feed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          version="${{ needs.version.outputs.version }}"
+          ls -la
+          sha256sum t3-*.tar.gz t3-*.zip > SHA256SUMS
+          date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # t3's feed file for Windows is latest.yml.
+          for pair in "linux-x64:latest-linux.yml" "linux-arm64:latest-linux-arm64.yml" "darwin-arm64:latest-mac.yml" "win32-x64:latest.yml"; do
+            key="${pair%%:*}"; feed="${pair#*:}"
+            ext="tar.gz"; [[ "$key" == win32-* ]] && ext="zip"
+            archive="t3-${version}-${key}.${ext}"
+            [ -f "$archive" ] || { echo "missing $archive" >&2; exit 1; }
+            printf 'version: %s\npath: %s\nsha256: %s\nreleaseDate: %s\n' \
+              "$version" "$archive" "$(sha256sum "$archive" | cut -d' ' -f1)" "$date" > "$feed"
+          done
+          cat SHA256SUMS latest-linux.yml
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          tag="v${version}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists" >&2; exit 1
+          fi
+          gh release create "$tag" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "${{ needs.version.outputs.sha }}" \
+            --title "t3 ${version} (Aiva)" \
+            --notes "Upstream $(echo "$version" | sed 's/-aiva\..*//') plus the patches in AIVA_PATCHES.md." \
+            --latest
+      - name: Record in Quantify
+        env:
+          QUANTIFY_KEY: ${{ secrets.QUANTIFY_KEY_T3 }}
+          QUANTIFY_COMMIT: ${{ needs.version.outputs.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: QUANTIFY_NAME="Aiva t3 $VERSION" QUANTIFY_VERSION="$VERSION" bash .github/scripts/quantify-release.sh

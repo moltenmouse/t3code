@@ -11124,6 +11124,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
+      // exactly as `thread.fork` makes; its first message (below) picks it up. The parent's own
+      // native history is untouched; a parent with no finished run gives an ordinary subagent.
+            providerInstanceId:
+              transfer.sourceProviderInstanceId ?? command.modelSelection.instanceId,
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
