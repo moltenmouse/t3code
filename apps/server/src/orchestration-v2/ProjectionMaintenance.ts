@@ -569,6 +569,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const head = bounds[0]?.sequence ?? 0;
 
         let deletedEventCount = 0;
+          const cutoff = DateTime.subtract(now, { milliseconds: Duration.toMillis(aiva.retained) });
+          const firstKept = yield* firstEventAfter(sql, prunedThrough, head, cutoff);
+          const throughSequence = Math.max(Math.min(firstKept - 1, projected), prunedThrough);
         const markIsDue =
           mark !== undefined &&
           DateTime.toEpochMillis(now) - Date.parse(mark.updated_at) >=
