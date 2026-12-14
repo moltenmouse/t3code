@@ -28,6 +28,7 @@ import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import { runOutcome } from "../../../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
+import { takeAivaNativeImport } from "../../../aiva/imports.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
@@ -625,6 +626,14 @@ const launchesThread = McpToolAccess.startsThreads(
           )?.supportedRuntimeModes,
         });
       }
+      // P7: continue an existing native conversation, when the sidecar named one.
+      const aivaImport = takeAivaNativeImport(input.clientRequestId);
+      const aivaImportDriver =
+        aivaImport === null
+          ? undefined
+          : (yield* (yield* ProviderRegistry.ProviderRegistry).getProviders).find(
+              (provider) => provider.instanceId === modelSelection.instanceId,
+            )?.driver;
       const result = yield* ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -655,6 +664,18 @@ const launchesThread = McpToolAccess.startsThreads(
         ...(linkOrigin === undefined ? {} : { linkOrigin }),
         // Kept only alongside linkOrigin: thread.create drops it otherwise.
         ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+        ...(aivaImport === null || aivaImportDriver === undefined
+          ? {}
+          : {
+              importedNativeThread: {
+                ref: {
+                  driver: aivaImportDriver,
+                  nativeId: aivaImport.nativeId,
+                  strength: "strong" as const,
+                },
+                metadata: { title: aivaImport.title ?? input.title },
+              },
+            }),
         // A link's word for it, like `delegatedFrom`: nothing else may name a run.
         ...(linkOrigin === undefined || input.workflowRun === undefined
           ? {}
