@@ -3383,7 +3383,33 @@ const make = Effect.gen(function* () {
           type: "worktree",
           baseRef: branchAtBase ? branch : base.commitSha,
           startFromOrigin: false,
-        };
+        } as const;
+        const aivaStrategy = aivaDelegationWorkspace(
+          input.clientRequestId,
+          parent.thread.worktreePath ?? project.workspaceRoot,
+          aivaCommitStrategy,
+        );
+        workspaceStrategy =
+          aivaStrategy !== aivaCommitStrategy
+            ? aivaStrategy
+            : {
+                type: "worktree",
+                baseRef: branchAtBase ? branch : base.commitSha,
+                startFromOrigin: false,
+              };
+      }
+      // Aiva P8: continuing the parent's native conversation means the child
+      // resumes the parent's own agent session, so it must run on the same
+      // provider instance. A different agent/model cannot read that session.
+      if (
+        input.forkContext === true &&
+        !isRetryOfAcceptedDelegation &&
+        target.modelSelection.instanceId !== parentRun.providerInstanceId
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "forkContext continues this session's own agent conversation, so the child runs on the same provider. Omit target (or match this session's provider).",
+        );
       }
       const parentNodeId = parentRun.rootNodeId;
       // The command commits the child's preparing run, which only this call

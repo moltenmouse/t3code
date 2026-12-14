@@ -294,6 +294,7 @@ const make = Effect.gen(function* () {
       }
       const parentNodeId = parentRun.rootNodeId;
       const { target } = input;
+      const remoteWorkspace = aivaRemoteWorkspace(input.isolation, input.clientRequestId);
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
@@ -371,6 +372,7 @@ const make = Effect.gen(function* () {
             ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
             : {}),
           message: task,
+          ...(remoteWorkspace === undefined ? {} : { workspaceStrategy: remoteWorkspace }),
           clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
           // The thread there shows it is this thread's subagent, with a way back.
           delegatedFrom: {

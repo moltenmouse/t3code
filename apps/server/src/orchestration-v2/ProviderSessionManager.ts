@@ -1,4 +1,5 @@
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { aivaThreadMcp } from "../aiva/threadConfig.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -853,11 +854,11 @@ export const layerWithOptions = (
                     ...existing,
                     mcpProject,
                     ...gatewaySignInRequiredFor(threadId),
-                    tools: yield* routeThroughGateway(
+                    // aiva P1: aiva.json's servers join the thread's list (never routed).
+                    ...aivaThreadMcp(
                       threadId,
-                      providerInstanceId,
                       existing,
-                      tools,
+                      yield* routeThroughGateway(threadId, providerInstanceId, existing, tools),
                     ),
                   });
                 }).pipe(
@@ -892,11 +893,11 @@ export const layerWithOptions = (
               ...credential.config,
               mcpProject,
               ...gatewaySignInRequiredFor(threadId),
-              tools: yield* routeThroughGateway(
+              // aiva P1: aiva.json's servers join the thread's list (never routed).
+              ...aivaThreadMcp(
                 threadId,
-                providerInstanceId,
                 credential.config,
-                tools,
+                yield* routeThroughGateway(threadId, providerInstanceId, credential.config, tools),
               ),
               hasPendingWake: projectionStore
                 .getThreadRecords(threadId, ["runs", "subagents"])

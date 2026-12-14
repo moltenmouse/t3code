@@ -68,6 +68,11 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
+  /**
+   * Aiva P4: environment the host adds for this thread's agent process (`aiva.json` threadEnv),
+   * for agents t3 starts from here (ACP agents, OpenCode 1.x). The host's servers are in `tools`.
+   */
+  readonly extraEnvironment?: Readonly<Record<string, string>>;
   /** The user's servers and skill switches; absent means none. */
   readonly tools?: McpProviderSessionTools;
   readonly mcpProject?:

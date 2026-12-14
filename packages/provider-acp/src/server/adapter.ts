@@ -1413,6 +1413,8 @@ export function acpMcpContext(
       T3_ACP_MCP_NODE: self.command,
       ...(self.entrypoint === undefined ? {} : { T3_ACP_MCP_ENTRYPOINT: self.entrypoint }),
       ...(callLauncher === undefined ? {} : { T3_ACP_MCP_CALL: callLauncher }),
+      // Aiva P4: the thread's `aiva.json` env (its scratch TMPDIR).
+      ...session.extraEnvironment,
     },
   };
 }

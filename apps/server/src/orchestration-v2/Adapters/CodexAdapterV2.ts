@@ -136,6 +136,7 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
+import { aivaCodexThreadParams } from "../../aiva/threadConfig.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -1914,7 +1915,7 @@ function codexThreadRuntimeParams(input: {
             omit_tools_from: ["code_mode", "deferred"],
           },
         };
-  return {
+  return aivaCodexThreadParams(input.threadId, {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
@@ -1961,7 +1962,7 @@ function codexThreadRuntimeParams(input: {
             },
           }),
     },
-  };
+  });
 }
 
 /** The user's MCP servers as `mcp_servers.<name>` keys, which leave other servers alone. */
