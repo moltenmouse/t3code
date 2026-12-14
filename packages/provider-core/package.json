@@ -95,6 +95,10 @@
       "types": "./src/server/notification.ts",
       "import": "./src/server/notification.ts"
     },
+    "./server/aivaInstructions": {
+      "types": "./src/server/aivaInstructions.ts",
+      "import": "./src/server/aivaInstructions.ts"
+    },
     "./server/orchestrationInstructions": {
       "types": "./src/server/orchestrationInstructions.ts",
       "import": "./src/server/orchestrationInstructions.ts"

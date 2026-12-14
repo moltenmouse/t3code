@@ -60,6 +60,7 @@ import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import { aivaHiddenTool } from "../aiva/hiddenTools.ts";
 import { loadAivaSettings } from "../aiva/settings.ts";
 import * as ToolFailures from "./ToolFailures.ts";
 import * as McpWebhookTransport from "./McpWebhookTransport.ts";
@@ -1711,13 +1712,18 @@ const layerToolExposure = Layer.effect(
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     return McpToolExposure.make(
-      () =>
-        server.tools.map(({ tool, annotations }) => ({
-          name: tool.name,
-          description: tool.description ?? "",
-          inputSchema: tool.inputSchema,
-          isEnabled: () => isToolRegistrationEnabled(annotations),
-        })),
+      () => {
+        // Aiva P41: tool_search never finds a tool aiva.json hides.
+        const aiva = loadAivaSettings();
+        return server.tools
+          .filter(({ tool }) => !aivaHiddenTool(tool.name, aiva))
+          .map(({ tool, annotations }) => ({
+            name: tool.name,
+            description: tool.description ?? "",
+            inputSchema: tool.inputSchema,
+            isEnabled: () => isToolRegistrationEnabled(annotations),
+          }));
+      },
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
   }),
@@ -1779,6 +1785,10 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
           return Effect.fail(
             new McpSchema.InvalidParams({ message: `Cannot invoke '${name}' via tool_call.` }),
           );
+        }
+        // Aiva P41: a tool aiva.json hides is as absent here as it is from tool_search.
+        if (aivaHiddenTool(name)) {
+          return Effect.fail(new McpSchema.InvalidParams({ message: `Tool '${name}' not found` }));
         }
         const rawArgs = record?.arguments;
         if (
@@ -1864,6 +1874,9 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      // Aiva P41: an agent's session never lists a tool aiva.json hides.
+      if (Option.getOrUndefined(scope)?.thread !== undefined && aivaHiddenTool(target))
+        return false;
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&

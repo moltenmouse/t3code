@@ -54,8 +54,8 @@ export const AIVA_SENTENCE_REWRITES: Readonly<Record<string, string>> = {
   "`t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread.":
     "`t3_thread_launch` makes new top-level threads, only when the user asks for a new thread.",
   // P41: with `html_preview` hidden, agents still show visuals with `html_render`.
-  "Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`.":
-    "Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_render`.",
+  "Answer data with a trend or comparison with a chart and show any visual asked for here: pass an HTML file or inline HTML to `html_preview`, then `html_render`.":
+    "Answer data with a trend or comparison with a chart and show any visual asked for here: pass an HTML file or inline HTML to `html_render`.",
 };
 
 /**

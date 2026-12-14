@@ -128,7 +128,7 @@ describe("app-only tools (P41)", () => {
     const text = visuals([...HIDDEN, ...APP_ONLY]);
     expect(text).toBe(`### Visuals and preview
 
-- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.`);
+- Answer data with a trend or comparison with a chart and show any visual asked for here: pass an HTML file or inline HTML to \`html_render\`. A screenshot file or text reply doesn't show it. Never start a server for it. Local images: absolute paths, unresized. Page tools write only on user request. Never use them to show results. An image to post, send or use elsewhere: a \`.png\` file path, never \`html_render\`.`);
   });
 
   it("leaves the visuals text as t3 wrote it while html_preview is shown", () => {
@@ -137,7 +137,7 @@ describe("app-only tools (P41)", () => {
     expect(upstream).toContain("`html_preview`, then `html_render`");
     // Hiding only the browser keeps the html_preview sentence word for word.
     expect(visuals(AIVA_TOOL_FAMILIES["preview_*"]!)).toContain(
-      "pass an HTML file path or inline HTML to `html_preview`, then `html_render`.",
+      "pass an HTML file or inline HTML to `html_preview`, then `html_render`.",
     );
   });
 
