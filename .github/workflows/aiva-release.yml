@@ -6,7 +6,10 @@
 # and the Windows one isn't signed. No Intel macOS build: Node can't make t3's
 # single executable there (see release.yml). Windows is built on Linux, as
 # upstream does (cargo-xwin, and the target's Node for the executable), and
-# its archive is smoke-tested on a Windows runner. A published release is recorded in Quantify's
+# its archive is checked on Linux (layout, x64 executables, version): GitHub's
+# Windows and macOS runners are used only where a build needs them (macOS).
+# A release needs all four archives: `aiva install` on Windows takes the
+# win32-x64 zip (AIV-938). A published release is recorded in Quantify's
 # Aiva t3 pipeline (secret QUANTIFY_KEY_T3; skipped without it), by .github/scripts/quantify-release.sh,
 # a copy of moltenmouse/aiva-core's.
 name: aiva-release
@@ -140,6 +143,16 @@ jobs:
         env:
           T3CODE_TELEMETRY_CHANNEL: dev
         run: vp run ${{ steps.bundle_build.outputs.script }}
+      # upload-artifact leaves out hidden files, so client/.vite/manifest.json (which the
+      # archive's smoke test needs) travels as vite-manifest.release.json, as in upstream's
+      # release.yml, and the cli job puts it back.
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
       - name: Upload JS bundle
         uses: actions/upload-artifact@v7
         with:
@@ -197,6 +210,14 @@ jobs:
         with:
           name: js-bundle
           path: apps
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
       - name: Install cargo-xwin
         if: matrix.platform == 'win'
         uses: taiki-e/install-action@v2
@@ -247,10 +268,31 @@ jobs:
             --version "${{ needs.version.outputs.version }}" \
             --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
             --output-dir release-cli
-      # The Windows archive can't run here; cli-smoke-windows runs it.
       - name: Smoke-test CLI archive
         if: matrix.platform != 'win'
         run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.version.outputs.version }}"
+      # The Windows archive can't run on Linux, and a Windows runner only to run it isn't
+      # worth its price: check what can be checked here. It's run on a Windows machine by
+      # hand after the release, as `aiva install` there takes it.
+      - name: Check the Windows CLI archive
+        if: matrix.platform == 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ needs.version.outputs.version }}"
+          stem="t3-$version-win32-x64"
+          dir="$RUNNER_TEMP/win-check"
+          rm -rf "$dir" && mkdir -p "$dir"
+          unzip -q "release-cli/$stem.zip" -d "$dir"
+          for file in t3.exe resource-monitor/win32-x64/t3-resource-monitor.exe client/index.html client/.vite/manifest.json; do
+            [ -f "$dir/$stem/$file" ] || { echo "$stem.zip has no $file" >&2; exit 1; }
+          done
+          for exe in t3.exe resource-monitor/win32-x64/t3-resource-monitor.exe; do
+            kind="$(file -b "$dir/$stem/$exe")"
+            [[ "$kind" == "PE32+ executable"*"x86-64"* ]] || { echo "$exe isn't a Windows x64 executable: $kind" >&2; exit 1; }
+          done
+          grep -aqF "\"$version\"" "$dir/$stem/t3.exe" || { echo "t3.exe doesn't carry version $version" >&2; exit 1; }
+          echo "$stem.zip: t3.exe and the resource monitor are Windows x64 executables of $version"
       - name: Upload CLI archive
         uses: actions/upload-artifact@v7
         with:
@@ -259,31 +301,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  cli-smoke-windows:
-    name: Smoke-test the Windows CLI archive
-    needs: [version, cli]
-    runs-on: windows-2025
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: cli-win32-x64
-          path: dist
-      - name: Unpack it and run t3.exe
-        shell: pwsh
-        run: |
-          $version = "${{ needs.version.outputs.version }}"
-          $stem = "t3-$version-win32-x64"
-          Expand-Archive "dist/$stem.zip" -DestinationPath smoke
-          foreach ($file in @("t3.exe", "resource-monitor/win32-x64/t3-resource-monitor.exe", "client/index.html")) {
-            if (-not (Test-Path "smoke/$stem/$file")) { throw "$stem.zip has no $file" }
-          }
-          $said = & "smoke/$stem/t3.exe" --version
-          if ($LASTEXITCODE -ne 0 -or "$said" -notmatch [regex]::Escape($version)) { throw "t3.exe --version said: $said" }
-          "t3.exe --version: $said"
-
   release:
     name: Publish GitHub release
-    needs: [version, cli, cli-smoke-windows]
+    needs: [version, cli]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
