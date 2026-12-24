@@ -294,6 +294,42 @@ describe("a deleted thread's checkout", () => {
     );
     expect(git(project, "rev-parse", "--verify", "main")).not.toBe("");
   });
+
+  it("goes with many others at once, whether or not git can work in their folders", async () => {
+    const ref = (n: number) => `refs/t3/orchestration-v2/checkpoints/many/ordinal/${n}`;
+    // More than a pipe holds: git, gone without reading, always breaks the write.
+    const refs = Array.from({ length: 8_000 }, (_, n) => ref(n));
+    const uncaught: Array<unknown> = [];
+    const onUncaught = (error: unknown) => uncaught.push(error);
+    const others = process.listeners("uncaughtException");
+    process.removeAllListeners("uncaughtException").on("uncaughtException", onUncaught);
+    try {
+      const threads = Array.from({ length: 8 }, (_, n) => {
+        const { project } = repo();
+        const plain = tempDir();
+        const gone = tempDir();
+        const broken = tempDir();
+        write(NodePath.join(broken, ".git"), "gitdir: /nowhere\n");
+        git(project, "update-ref", ref(n), "HEAD");
+        const deleted = removeCheckpointRefs(
+          [plain, broken, gone]
+            .flatMap((cwd) => refs.map((name) => ({ cwd, ref: name })))
+            .concat({ cwd: project, ref: ref(n) }),
+          null,
+        );
+        // Chosen while it was there, gone by the time git runs in it.
+        NodeFS.rmSync(gone, { recursive: true });
+        return { project, deleted };
+      });
+      // None of the three counts, and the repository after them still loses its ref.
+      expect(await Promise.all(threads.map((t) => t.deleted))).toEqual(threads.map(() => 1));
+      for (const { project } of threads) expect(git(project, "for-each-ref", "refs/t3")).toBe("");
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      for (const listener of others) process.on("uncaughtException", listener);
+    }
+  });
 });
 
 describe("a deleted thread's rows", () => {
