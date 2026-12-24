@@ -308,9 +308,11 @@ describe("a deleted thread's checkout", () => {
         const { project } = repo();
         const plain = tempDir();
         const gone = tempDir();
+        const broken = tempDir();
+        write(NodePath.join(broken, ".git"), "gitdir: /nowhere\n");
         git(project, "update-ref", ref(n), "HEAD");
         const deleted = removeCheckpointRefs(
-          [plain, gone]
+          [plain, broken, gone]
             .flatMap((cwd) => refs.map((name) => ({ cwd, ref: name })))
             .concat({ cwd: project, ref: ref(n) }),
           null,
@@ -319,7 +321,7 @@ describe("a deleted thread's checkout", () => {
         NodeFS.rmSync(gone, { recursive: true });
         return { project, deleted };
       });
-      // Neither broken folder counts, and the repository after them still loses its ref.
+      // None of the three counts, and the repository after them still loses its ref.
       expect(await Promise.all(threads.map((t) => t.deleted))).toEqual(threads.map(() => 1));
       for (const { project } of threads) expect(git(project, "for-each-ref", "refs/t3")).toBe("");
       expect(uncaught).toEqual([]);
