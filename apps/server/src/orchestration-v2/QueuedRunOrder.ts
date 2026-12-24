@@ -1,6 +1,8 @@
 import type { OrchestrationV2Run, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { aivaPersonFirst } from "../aiva/reportQueue.ts";
+
 export function isAutomaticCompletionRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
   run: OrchestrationV2Run,
@@ -36,7 +38,10 @@ export function queuedRunsInDeliveryOrder(
     const completion = completions[completionIndex];
     const message = messages[messageIndex];
     if (completion === undefined || message === undefined) {
-      return [...ordered, ...completions.slice(completionIndex), ...messages.slice(messageIndex)];
+      return aivaPersonFirst(
+        [...ordered, ...completions.slice(completionIndex), ...messages.slice(messageIndex)],
+        projection.messages,
+      );
     }
     if (
       DateTime.toEpochMillis(completion.requestedAt) <= DateTime.toEpochMillis(message.requestedAt)

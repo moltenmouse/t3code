@@ -26,6 +26,12 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     ON orchestration_v2_projection_provider_threads(
       json_extract(payload_json, '$.nativeThreadRef.nativeId'))
     WHERE json_valid(payload_json)`;
+    // P51: a report's settling reads the tasks of one run, without walking every task the thread ever had.
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_thread_run_idx
+    ON orchestration_v2_projection_subagents(thread_id, run_id)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_unfinished_idx
+    ON orchestration_v2_projection_subagents(child_thread_id)
+    WHERE json_valid(payload_json) AND json_extract(payload_json, '$.result') IS NULL`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_events_sequence_time_idx
     ON orchestration_events(sequence, occurred_at)`;
   },

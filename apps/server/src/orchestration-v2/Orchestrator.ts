@@ -252,6 +252,13 @@ import { aivaFailedBeforeStart } from "../aiva/startFailure.ts";
 import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 import { linkedChildLineage } from "../aiva/linkedChild.ts";
 import { leftTask, PARENT_SET_TASK_RESULT, parentSetLineage } from "../aiva/parentSet.ts";
+import {
+  aivaReportsJoin,
+  aivaReportText,
+  aivaWithdrawnWake,
+  isAivaPersonMessage,
+  isAivaQuietSend,
+} from "../aiva/reportQueue.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -944,6 +951,8 @@ function mayStartSubagentFollowup(
 ): boolean {
   if (command.scheduledTaskId !== undefined || command.restartContinuationOfRunId !== undefined)
     return false;
+  // aiva P51: mail from others than the parent is not work the parent waits on.
+  if (isAivaQuietSend(command.messageId)) return false;
   if (isCompactionCommandMessage({ role: "user", ...command })) return false;
   if (command.notification !== undefined)
     return (
@@ -1039,6 +1048,9 @@ function delegatedCompletionWakeDetail(
   taskIds: ReadonlyArray<string>,
   tasks: ReadonlyArray<OrchestrationV2Subagent>,
 ): string {
+  // aiva P51: each child's newest result, and a line for each earlier one.
+  const aivaText = aivaReportText(taskIds, tasks);
+  if (aivaText !== undefined) return aivaText;
   let remainingBytes = DELEGATED_RESULT_INLINE_BYTES;
   return taskIds
     .map((taskId) => {
@@ -2325,6 +2337,101 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return { thread, parentRun, runs, messages, subagents };
     });
 
+  /**
+   * aiva P51: gives this report's tasks to the report that waits in the thread's queue, if there is one, so it
+   * tells of them all. The tasks then belong to the run that report is for, as if that run had started them; their
+   * own run owes nothing more. A child's reports join only within one of its own tasks, which end with their work.
+   */
+  const aivaJoinWaitingReport = Effect.fn("Orchestrator.aivaJoinWaitingReport")(function* (
+    threadId: ThreadId,
+    parentRunId: RunId,
+    messageId: MessageId,
+  ) {
+    if (!aivaReportsJoin()) return false;
+    const { runs: queued } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+      runStatuses: ["queued"],
+    });
+    if (queued.length === 0) return false;
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageRoles: ["user"],
+      messageIds: queued.map((run) => run.userMessageId),
+    });
+    const waiting = messages.filter(
+      (message) => message.delegatedCompletion !== undefined && message.id !== messageId,
+    );
+    if (waiting.length === 0) return false;
+    const { runs: owners } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+      runIds: [parentRunId, ...waiting.map((message) => message.delegatedCompletion!.parentRunId)],
+    });
+    const owner = owners.find((run) => run.id === parentRunId);
+    const own = owner?.delegatedCompletion;
+    if (owner === undefined || own?.delivery?.messageId !== messageId) return false;
+    for (const message of waiting) {
+      const host = owners.find((run) => run.id === message.delegatedCompletion!.parentRunId);
+      const cohort = host?.delegatedCompletion;
+      if (
+        host === undefined ||
+        host.id === owner.id ||
+        host.delegatedTaskId !== owner.delegatedTaskId ||
+        cohort?.disposition !== "open" ||
+        cohort.delivery?.messageId !== message.id
+      )
+        continue;
+      const taskIds = Array.from(new Set([...cohort.delivery.taskIds, ...own.delivery.taskIds]));
+      const { subagents } = yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
+        subagentIds: taskIds,
+      });
+      const joining = new Set(own.delivery.taskIds);
+      const now = yield* DateTime.now;
+      yield* writeSystemEvents(
+        [
+          ...subagents
+            .filter((task) => joining.has(task.id))
+            .map((task) => ({
+              type: "subagent.updated" as const,
+              threadId,
+              runId: host.id,
+              nodeId: task.id,
+              driver: task.driver,
+              providerInstanceId: task.providerInstanceId,
+              occurredAt: now,
+              payload: { ...task, runId: host.id, updatedAt: now },
+            })),
+          ...delegatedCompletionPlanEvents(
+            threadId,
+            {
+              parentRun: { ...owner, delegatedCompletion: { ...own, delivery: null } },
+              message: undefined,
+            },
+            owner.providerInstanceId,
+            now,
+          ),
+          ...delegatedCompletionPlanEvents(
+            threadId,
+            {
+              parentRun: {
+                ...host,
+                delegatedCompletion: { ...cohort, delivery: { ...cohort.delivery, taskIds } },
+              },
+              message: {
+                ...message,
+                text: delegatedCompletionWakeDetail(taskIds, subagents),
+                delegatedCompletion: { ...message.delegatedCompletion!, taskIds },
+                updatedAt: now,
+              },
+            },
+            host.providerInstanceId,
+            now,
+          ),
+        ],
+        [],
+        { updateDelegatedCompletionOnly: true },
+      );
+      return true;
+    }
+    return false;
+  });
+
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
@@ -2347,6 +2454,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageIds: [delivery.messageId],
       });
       const message = messages.messages[0];
+      if (
+        message === undefined &&
+        (yield* aivaJoinWaitingReport(threadId, parentRunId, delivery.messageId))
+      )
+        return;
       if (message !== undefined) {
         if (message.delegatedCompletion === undefined || message.runId === null) return;
         const runs = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
@@ -8282,6 +8394,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return;
     }
+    // aiva P51: another report was queued since this one was offered: it joins that.
+    if (
+      command.delegatedCompletion !== undefined &&
+      (yield* aivaJoinWaitingReport(
+        command.threadId,
+        command.delegatedCompletion.parentRunId,
+        command.messageId,
+      ).pipe(mapDispatchError(command)))
+    ) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        occurredAt: yield* DateTime.now,
+        payload: projection.thread,
+      });
+      return;
+    }
     const activeProviderInstanceId = projection.providerThreads.find(
       (candidate) => candidate.id === projection.thread.activeProviderThreadId,
     )?.providerInstanceId;
@@ -11388,6 +11520,65 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  /** aiva P51: whether quiet mail started this turn (or the turn it continues) and it's no task's yet. */
+  const aivaQuietTurn = Effect.fnUntraced(function* (threadId: ThreadId, runId: RunId) {
+    for (let id: RunId | undefined = runId; id !== undefined;) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+        runIds: [id],
+      });
+      const run: OrchestrationV2Run | undefined = runs[0];
+      if (run === undefined || run.delegatedTaskId !== undefined) return false;
+      if (isAivaQuietSend(run.userMessageId)) return true;
+      id = run.restartContinuationOfRunId;
+    }
+    return false;
+  });
+
+  /**
+   * aiva P51: a queued message that went into a turn quiet mail started: the task its own turn was to be is now that
+   * turn's. Returns the turn when its row changes only in that, see `recordSubagentFollowup`.
+   */
+  const aivaPromotedTask = Effect.fnUntraced(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "queued-message.promote-to-steer" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const pending = yield* Ref.get(events);
+    const target = pending.findLast((event) => event.type === "message.updated")?.runId;
+    if (target === undefined || target === command.queuedRunId) return undefined;
+    const { runs } = yield* projectionStore.getThreadRecords(command.threadId, ["runs"], {
+      runIds: [command.queuedRunId, target],
+    });
+    const taskId = runs.find((run) => run.id === command.queuedRunId)?.delegatedTaskId;
+    const stored = runs.find((run) => run.id === target);
+    if (
+      taskId === undefined ||
+      stored === undefined ||
+      !(yield* aivaQuietTurn(command.threadId, target))
+    )
+      return undefined;
+    const restarted = pending
+      .flatMap((event) =>
+        event.type === "run.updated" && event.payload.id === target ? [event.payload] : [],
+      )
+      .at(-1);
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "run.updated",
+      threadId: command.threadId,
+      runId: target,
+      providerInstanceId: stored.providerInstanceId,
+      occurredAt: yield* DateTime.now,
+      payload: { ...(restarted ?? stored), delegatedTaskId: taskId },
+    });
+    return restarted === undefined ? target : undefined;
+  });
+
+  /**
+   * aiva P51: returns the running turn this gives a task, if its row changes only in that. Its provider run ends it
+   * without the thread's lock, so the commit then keeps what the row has by then.
+   */
   const recordSubagentFollowup = Effect.fnUntraced(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -11408,7 +11599,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (event.type === "run.created" && event.payload.id === message.runId) ||
         (event.type === "run-attempt.created" && event.payload.runId === message.runId),
     );
-    if (!startsAttempt) return;
+    // aiva P51: a turn that quiet mail started has no task to join; one steered into makes it one.
+    if (!startsAttempt && !(yield* aivaQuietTurn(command.threadId, message.runId))) return;
     const child = yield* projectionStore.getThread(command.threadId);
     const parentThreadId = child.lineage.parentThreadId;
     // Any thread's send, a sibling's included, is work the parent waits on; a run the child
@@ -11435,6 +11627,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (row) => row.id === message.runId,
       );
     if (run === undefined || run.delegatedTaskId !== undefined) return;
+    const onlyTask =
+      startsAttempt ||
+      pending.some((event) => event.type === "run.updated" && event.payload.id === run.id)
+        ? undefined
+        : run.id;
     // A wake continues the follow-up whose run started the held work, else the latest, while it
     // is open, as it continues the original task.
     const latestFollowupId =
@@ -11496,7 +11693,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: message.createdAt,
         payload: { ...run, delegatedTaskId: openFollowup.id },
       });
-      return;
+      return onlyTask;
     }
     const owner = followUpOwnerRun(parent.runs);
     if (owner === null || owner.rootNodeId === null) return;
@@ -11628,6 +11825,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: turnItem,
     });
+    return onlyTask;
   });
 
   /** Lifts the fence from a thread that was moved here; see the command. */
@@ -13733,10 +13931,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const automaticRuns = queuedRuns.filter((run) => isAutomaticCompletionRun(projection, run));
-    if (
-      command.beforeRunId !== null &&
-      automaticRuns.some((run) => run.id === command.beforeRunId)
-    ) {
+    const beforeAutomatic = automaticRuns.some((run) => run.id === command.beforeRunId);
+    // aiva P51: a person's message is before those already: it stays the last of theirs.
+    const beforeRunId =
+      beforeAutomatic && isAivaPersonMessage(movingMessage) ? null : command.beforeRunId;
+    if (beforeRunId !== null && beforeAutomatic) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -13746,14 +13945,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const reorderableRuns = queuedRuns.filter((run) => !isAutomaticCompletionRun(projection, run));
     const withoutMoving = reorderableRuns.filter((run) => run.id !== command.runId);
     const beforeIndex =
-      command.beforeRunId === null
+      beforeRunId === null
         ? withoutMoving.length
-        : withoutMoving.findIndex((run) => run.id === command.beforeRunId);
+        : withoutMoving.findIndex((run) => run.id === beforeRunId);
     if (beforeIndex === -1) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
-        cause: `Queue target ${command.beforeRunId} is not queued.`,
+        cause: `Queue target ${beforeRunId} is not queued.`,
       });
     }
     const reordered = [
@@ -16929,9 +17128,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if ((cancelled || stopped) && terminalStatus === "completed")
         outcome = terminalStatus = "interrupted";
       // Every result the child sent is among its own transfers, far fewer than the parent's.
-      const childTransfers = yield* projectionStore.getThreadRecords(childThreadId, [
-        "contextTransfers",
-      ]);
+      // aiva P51: and only this run's is asked for.
+      const childTransfers = yield* projectionStore.getThreadRecords(
+        childThreadId,
+        ["contextTransfers"],
+        { delegatedResultSent: { threadId: parentThreadId, runId: childRun.id } },
+      );
       const existingResultTransfer = childTransfers.contextTransfers.find(
         (transfer) =>
           transfer.type === "subagent_result" &&
@@ -16967,6 +17169,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               cancelledRunId: childRun.id,
               completionDelivery: { state: "disposed" as const, observedByRunId: null },
             }
+          : {}),
+        // aiva P51: Aiva took its own wake back and sends it again later: nothing to report.
+        ...(aivaWithdrawnWake(childRun)
+          ? { completionDelivery: { state: "disposed" as const, observedByRunId: null } }
           : {}),
       };
       const completionPlan = yield* planDelegatedCompletionDelivery({
@@ -17088,7 +17294,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     childThreadId: ThreadId,
     options?: { readonly settledContinuationOf?: RunId; readonly syncRunId?: RunId },
   ) {
-    const child = yield* projectionStore.getThreadRecords(childThreadId, ["contextTransfers"]);
+    const child = { thread: yield* projectionStore.getThread(childThreadId) };
     const parentThreadId = child.thread.lineage.parentThreadId;
     const forkedFrom = child.thread.forkedFrom;
     if (
@@ -17097,16 +17303,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       forkedFrom?.type !== "node"
     )
       return;
+    // aiva P51: one of the results it sent says whether it has sent any, and its finished tasks stay unread.
+    const { contextTransfers } = yield* projectionStore.getThreadRecords(
+      childThreadId,
+      ["contextTransfers"],
+      { delegatedResultSent: { threadId: parentThreadId } },
+    );
+    const resultSent = contextTransfers.length > 0;
     // Each task of this child names it, so the parent's other tasks stay unread.
     const parent = yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], {
       subagentChildThreadIds: [childThreadId],
+      ...(resultSent ? { subagentsWithoutResultOr: [forkedFrom.nodeId] } : {}),
     });
-    const resultSent = child.contextTransfers.some(
-      (transfer) =>
-        transfer.type === "subagent_result" &&
-        transfer.sourceThreadId === childThreadId &&
-        transfer.targetThreadId === parentThreadId,
-    );
     const openTasks = parent.subagents.filter(
       (task) =>
         task.origin === "app_owned" &&
@@ -17142,7 +17350,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // such run yet when this call settled the task, from the same result run.
     const { resultRun } = progress;
     const resultTaskId = resultRun?.delegatedTaskId ?? forkedFrom.nodeId;
-    const resultTask = parent.subagents.find((task) => task.id === resultTaskId);
+    const resultTask =
+      parent.subagents.find((task) => task.id === resultTaskId) ??
+      (yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], {
+        subagentIds: [resultTaskId],
+      })).subagents.find((task) => task.childThreadId === childThreadId);
     const taskCancelled =
       resultRun !== undefined &&
       cancelCoversRun(childControls, resultTask?.cancelledRunId, resultRun);
@@ -17702,7 +17914,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
         cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
-        yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        updateDelegatedCompletionOnlyRunId = yield* recordSubagentFollowup(dispatched, events).pipe(
+          mapDispatchError(command),
+        );
         break;
       }
       case "notification.delivery.accept":
@@ -17774,6 +17988,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command,
           events,
           effects,
+        );
+        updateDelegatedCompletionOnlyRunId = yield* aivaPromotedTask(command, events).pipe(
+          mapDispatchError(command),
         );
         break;
       case "queued-run.start":
@@ -18548,10 +18765,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const parentTaskSyncRetries = yield* FiberSet.make();
   const syncDelegatedParentTask = Effect.fn("Orchestrator.syncDelegatedParentTask")(function* (
     childThreadId: ThreadId,
-    options: { readonly syncRunId: RunId | undefined; readonly retry: boolean },
+    options: {
+      readonly syncRunId: RunId | undefined;
+      readonly retry: boolean;
+      readonly stopped: boolean;
+    },
   ) {
     const parentThreadId = yield* appOwnedSubagentParentThreadId(childThreadId);
     if (parentThreadId === undefined) return;
+    // aiva P51: a child that owes its parent no result doesn't queue for the parent's lock. A
+    // stopped one still ends its open question there.
+    if (
+      aivaReportsJoin() &&
+      !options.retry &&
+      !options.stopped &&
+      !(yield* projectionStore.hasPendingDelegatedCompletion(childThreadId, {
+        unfinishedOnly: true,
+      }))
+    )
+      return;
     const finalize = finalizeAppOwnedSubagent(
       childThreadId,
       options.syncRunId === undefined ? undefined : { syncRunId: options.syncRunId },
@@ -18568,19 +18800,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const updateDelegatedParentTask = Effect.fn("Orchestrator.updateDelegatedParentTask")(function* (
     childThreadId: ThreadId,
     syncRunId?: RunId,
+    stopped = false,
   ) {
     const context = {
       threadId: childThreadId,
       ...(syncRunId === undefined ? {} : { runId: syncRunId }),
     };
-    yield* syncDelegatedParentTask(childThreadId, { syncRunId, retry: false }).pipe(
+    yield* syncDelegatedParentTask(childThreadId, { syncRunId, retry: false, stopped }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("Retrying a delegated task update for its parent", {
           ...context,
           cause,
         }).pipe(
           Effect.andThen(
-            syncDelegatedParentTask(childThreadId, { syncRunId, retry: true }).pipe(
+            syncDelegatedParentTask(childThreadId, { syncRunId, retry: true, stopped }).pipe(
               Effect.retry({ schedule: parentTaskSyncRetry }),
               Effect.delay("1 second"),
               Effect.catchCause((cause) =>
@@ -18659,7 +18892,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
       }
-      yield* updateDelegatedParentTask(threadId, run.id);
+      yield* updateDelegatedParentTask(
+        threadId,
+        run.id,
+        run.status === "interrupted" || run.status === "cancelled",
+      );
     },
     (effect, stored) =>
       effect.pipe(
