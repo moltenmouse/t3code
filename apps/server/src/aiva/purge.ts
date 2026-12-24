@@ -246,7 +246,9 @@ const git = (cwd: string, args: ReadonlyArray<string>, input?: string) =>
       { timeout: 60_000 },
       (error) => (error ? reject(error) : resolve()),
     );
-    if (input !== undefined) child.stdin?.end(input);
+    // git leaves without reading when the folder isn't a repository: unhandled, the broken write
+    // would end t3 (AIV-975).
+    if (input !== undefined) child.stdin?.on("error", reject).end(input);
   });
 
 /** Deletes the thread's checkpoint refs in the repositories they were made in. */
