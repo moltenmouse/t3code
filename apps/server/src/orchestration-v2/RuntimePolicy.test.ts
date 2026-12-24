@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off processEnvInEffect:off -- one test writes its own aiva.json.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -37,6 +42,7 @@ function makeThread(input: {
   readonly now: DateTime.Utc;
   readonly worktreePath: string | null;
   readonly runtimeMode?: RuntimeMode;
+  readonly tags?: ReadonlyArray<string>;
 }): OrchestrationV2AppThread {
   const threadId = ThreadId.make("thread:runtime-policy");
   return {
@@ -65,6 +71,7 @@ function makeThread(input: {
     settledAt: null,
     lastVisitedAt: null,
     deletedAt: null,
+    ...(input.tags === undefined ? {} : { tags: input.tags }),
   };
 }
 
@@ -206,6 +213,44 @@ it.layer(layerTest)("RuntimePolicyV2", (it) => {
       assert.equal(yield* modeFor(grokInstanceId, "auto"), "auto");
       assert.equal(yield* modeFor(grokInstanceId, "full-access"), "full-access");
       assert.equal(yield* modeFor(providerInstanceId, "auto-accept-edits"), "auto-accept-edits");
+    }),
+  );
+
+  it.effect("runs a thread Aiva tags access:ask read-only, asking nothing (P50)", () =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const now = yield* DateTime.now;
+      const previous = process.env.T3CODE_AIVA_SETTINGS;
+      const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "aiva-access-"));
+      const file = NodePath.join(dir, "aiva.json");
+      process.env.T3CODE_AIVA_SETTINGS = file;
+      const resolve = (tags: ReadonlyArray<string>) =>
+        policy.resolve({ thread: makeThread({ now, worktreePath: null, tags }), modelSelection });
+      try {
+        // Without aiva.json the tag means nothing.
+        assert.notProperty(yield* resolve(["access:ask"]), "sandboxPolicy");
+        NodeFS.writeFileSync(file, "{}");
+        const ask = yield* resolve(["type:team_assistant", "access:ask"]);
+        assert.equal(ask.approvalPolicy, "never");
+        assert.deepEqual(ask.sandboxPolicy, {
+          type: "readOnly",
+          access: { type: "fullAccess" },
+          networkAccess: false,
+        });
+        assert.equal(
+          ask.runtimeMode,
+          "full-access",
+          "its mode is kept: the policy is what limits it",
+        );
+        for (const tags of [[], ["access:suggest"], ["access:build"]]) {
+          const other = yield* resolve(tags);
+          assert.notProperty(other, "sandboxPolicy");
+          assert.notProperty(other, "approvalPolicy");
+        }
+      } finally {
+        if (previous === undefined) delete process.env.T3CODE_AIVA_SETTINGS;
+        else process.env.T3CODE_AIVA_SETTINGS = previous;
+      }
     }),
   );
 

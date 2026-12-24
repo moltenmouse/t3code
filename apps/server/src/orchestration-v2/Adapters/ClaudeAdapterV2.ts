@@ -1,4 +1,5 @@
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { aivaServerAllowRules } from "../../aiva/accessLevels.ts";
 import { aivaClaudeQueryOptions } from "../../aiva/threadConfig.ts";
 import { aivaFullAccessApproves } from "../../aiva/approvals.ts";
 import { aivaSendToUserInstructions } from "../../aiva/sendToUserInstructions.ts";
@@ -2975,8 +2976,10 @@ export function claudeMcpQueryOverrides(input: {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
   }
   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
+  // P50: in a read-only sandbox (an Aiva Ask thread) Aiva's own servers are pre-approved too: the sidecar
+  // refuses what the level doesn't allow, and `dontAsk` would otherwise refuse all of them.
   const mcpAllowedTools = input.readOnlySandbox
-    ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
+    ? [...CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS, ...aivaServerAllowRules()]
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
   // The user's servers are not pre-approved: full access already skips the
   // prompt, so an allow rule would only bypass the modes that ask to approve.

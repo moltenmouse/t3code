@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { AIVA_ASK_POLICY, aivaAskOnly } from "../aiva/accessLevels.ts";
 import { aivaInteractionMode } from "../aiva/noPlanMode.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -197,6 +198,8 @@ export const layerFromProjectStore: Layer.Layer<
           cwd,
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
+          // P50: answering someone in Teams whose Aiva access level is Ask: read-only, nothing asked.
+          ...(aivaAskOnly(input.thread.tags) ? AIVA_ASK_POLICY : {}),
         });
       }),
     });
