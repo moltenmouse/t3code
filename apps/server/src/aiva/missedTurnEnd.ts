@@ -87,11 +87,13 @@ const make = Effect.gen(function* () {
       turn.runId,
       turn.rootNodeId,
     );
-    const run = records.runs.find((candidate) => candidate.id === turn.runId);
+    const stale = records.runs.find((candidate) => candidate.id === turn.runId);
     // The run has another turn now (a restart or a retry), or has ended.
-    if (run === undefined || !isOpen(run) || run.activeAttemptId !== turn.attemptId) return true;
+    if (stale === undefined || !isOpen(stale) || stale.activeAttemptId !== turn.attemptId)
+      return true;
     const attempt = records.attempts.find((candidate) => candidate.id === turn.attemptId);
     if (attempt === undefined) return true;
+    const run = { ...stale, startedAt: stale.startedAt ?? attempt.startedAt };
 
     if (isTerminal(attempt.status)) {
       // The end was written and something put the run back since. Only the run itself is wrong. Its delegated
@@ -131,7 +133,9 @@ const make = Effect.gen(function* () {
       if (written.committed) yield* report(turn, "put back");
       return true;
     }
-    if (!last) return false;
+    // A run and its attempt start in one write, so this one was put back to before it, and t3's own end is refused.
+    const putBackToStart = run.status === "starting" && attempt.status === "running";
+    if (!last && !putBackToStart) return false;
 
     const rootNode = records.nodes.find((candidate) => candidate.id === turn.rootNodeId);
     const providerThread = records.providerThreads.find(

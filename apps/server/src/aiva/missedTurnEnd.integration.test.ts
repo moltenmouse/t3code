@@ -13,6 +13,7 @@ import {
   CommandId,
   type EventId,
   MessageId,
+  NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   RunId,
@@ -200,20 +201,22 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
     const eventSink = yield* EventSink.EventSinkV2;
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create"),
-      threadId,
-      projectId: ProjectId.make("project:missed-turn-end"),
-      title: "Missed turn end",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: cwd,
-      createdBy: "user",
-      creationSource: "web",
-    });
+    const createThread = (id: ThreadId) =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${id}`),
+        threadId: id,
+        projectId: ProjectId.make("project:missed-turn-end"),
+        title: "Missed turn end",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    yield* createThread(threadId);
     let written = 0;
     const projection = orchestrator.getThreadProjection(threadId);
     /** A person's message, sent the way the app does when the session is busy. */
@@ -282,6 +285,8 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     });
     return {
       projection,
+      read: orchestrator.getThreadProjection,
+      createThread,
       dispatch,
       send,
       withdraw,
@@ -603,14 +608,107 @@ it.effect("25 December: a turn put back to starting while it ran ends once Claud
       // t3's own end is refused: it expects a running turn.
       assert.equal((yield* first).status, "starting");
       assert.equal(yield* t3.statusOf("person"), "queued");
-      yield* TestClock.adjust("60 seconds");
-      yield* t3.settle;
-      assert.equal((yield* first).status, "starting");
       yield* TestClock.adjust("2 seconds");
       yield* t3.settle;
+      assert.deepEqual((yield* first).startedAt, run.startedAt);
       assert.isNotNull((yield* first).checkpointId);
       assert.equal((yield* first).status, "completed");
       assert.equal(yield* t3.statusOf("person"), "running");
+    }),
+  ),
+);
+
+it.effect("25 December: a sub-session's turn ended that way still reports its answer", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      const parentId = ThreadId.make("thread:parent");
+      yield* t3.createThread(parentId);
+      yield* t3.send("first");
+      yield* t3.claude(t3.answers("Not done yet."), result(), state("idle"));
+      // Its task is still open: it takes a second turn.
+      const { thread, runs } = yield* t3.projection;
+      const now = yield* DateTime.now;
+      const taskId = NodeId.make("node:task");
+      const parentRun = {
+        ...runs[0]!,
+        id: RunId.make("run:parent"),
+        threadId: parentId,
+        userMessageId: MessageId.make("message:parent"),
+        activeAttemptId: null,
+        checkpointId: null,
+      };
+      yield* t3.write({
+        type: "run.updated",
+        threadId: parentId,
+        runId: parentRun.id,
+        occurredAt: now,
+        payload: parentRun,
+      });
+      yield* t3.write({
+        type: "subagent.updated",
+        threadId: parentId,
+        runId: parentRun.id,
+        occurredAt: now,
+        payload: {
+          id: taskId,
+          threadId: parentId,
+          runId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          providerInstanceId: parentRun.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: threadId,
+          nativeTaskRef: null,
+          prompt: "Do it.",
+          title: "Do it",
+          model: null,
+          completionWake: "always",
+          completionDelivery: { state: "pending", observedByRunId: null },
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+      });
+      yield* t3.write({
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...thread,
+          lineage: {
+            parentThreadId: parentId,
+            relationshipToParent: "subagent",
+            rootThreadId: parentId,
+          },
+          forkedFrom: { type: "node", nodeId: taskId },
+        },
+      });
+      yield* t3.send("second");
+      const second = (yield* t3.projection).runs.find((run) => run.userMessageId === "second")!;
+      assert.equal(second.status, "running");
+      yield* t3.write({
+        type: "run.updated",
+        threadId,
+        runId: second.id,
+        occurredAt: now,
+        payload: { ...second, status: "starting", startedAt: null },
+      });
+      yield* t3.claude(t3.answers("The answer."), result(), state("idle"));
+      const parent = t3.read(parentId);
+      assert.equal((yield* parent).subagents[0]?.status, "running");
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      const { subagents, messages } = yield* parent;
+      assert.equal(subagents[0]?.status, "completed");
+      assert.equal(subagents[0]?.result, "The answer.");
+      assert.include(
+        messages.find((message) => message.delegatedCompletion !== undefined)?.text,
+        "The answer.",
+      );
     }),
   ),
 );
