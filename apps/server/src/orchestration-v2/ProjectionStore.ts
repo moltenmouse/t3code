@@ -6,6 +6,7 @@ import * as Digest from "effect/crypto/Digest";
 
 import * as AivaReadIndexes from "../aiva/readIndexes.ts";
 import { aivaReportsJoin } from "../aiva/reportQueue.ts";
+import { aivaNamedTasks } from "../aiva/subagentRecords.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -4259,6 +4260,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ORDER BY COALESCE(node.started_at, ''), retained.node_id ASC
           `).map((row) => row.node_id),
               );
+        // aiva P54: only the tasks the window names, not all of each run it touches.
+        const namedTasks = window === undefined ? undefined : aivaNamedTasks(storedTurnItems);
         const cohortProviderThreadIds = cohortJson("providerThreadId");
         const cohortProviderTurnIds = cohortJson("providerTurnId");
         const cohortMessageIds = cohortJson("messageId");
@@ -4559,10 +4562,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           `
               : sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_subagents
-            WHERE thread_id = ${threadId}
+            WHERE ${
+              namedTasks === undefined
+                ? sql`thread_id = ${threadId}
               AND (status IN ('pending','starting','running','waiting')
                 OR run_id IN (SELECT value FROM json_each(${cohortRunIds}))
-                OR parent_node_id IN (SELECT value FROM json_each(${cohortNodeIds})))
+                OR parent_node_id IN (SELECT value FROM json_each(${cohortNodeIds})))`
+                : // One OR over the thread reads every task it ever had; each branch here seeks its own.
+                  sql`rowid IN (
+              SELECT rowid FROM orchestration_v2_projection_subagents
+              WHERE thread_id = ${threadId} AND status IN ('pending','starting','running','waiting')
+              UNION
+              SELECT rowid FROM orchestration_v2_projection_subagents
+              WHERE ${threadColumn(namedTasks)} = ${threadId} AND subagent_id IN (
+                SELECT value FROM json_each(${encodeIdList(namedTasks)})
+                UNION
+                SELECT task.value FROM json_each(${cohortMessageIds}) AS shown
+                CROSS JOIN orchestration_v2_projection_messages AS message
+                  ON message.message_id = shown.value
+                CROSS JOIN json_each(message.payload_json, '$.delegatedCompletion.taskIds') AS task
+              )
+            )`
+            }
             ORDER BY COALESCE(started_at, ''), subagent_id ASC
           `,
           fields !== undefined && !fields.includes("providerSessions")
@@ -4888,7 +4909,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json FROM orchestration_v2_projection_context_transfers
             WHERE (source_thread_id = ${threadId} OR target_thread_id = ${threadId})
               AND (status IN ('pending','running','waiting')
-                OR target_run_id IN (SELECT value FROM json_each(${cohortRunIds}))
+                OR (target_run_id IN (SELECT value FROM json_each(${cohortRunIds}))
+                  ${namedTasks === undefined ? sql`` : sql`AND NOT (type = 'subagent_result' AND status = 'consumed')`})
                 OR json_extract(payload_json, '$.contextHandoffId') IN
                   (SELECT value FROM json_each(${cohortHandoffIds})))
             ORDER BY rowid ASC
