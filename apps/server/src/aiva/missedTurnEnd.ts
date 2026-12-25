@@ -2,7 +2,13 @@
  * P52: a turn whose end t3 missed is ended when Claude says it's over: its adapter hands the turn over once Claude is
  * idle (`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`) or starts a turn by itself. Off without aiva.json.
  */
-import type { NodeId, OrchestrationV2Run, RunAttemptId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  type NodeId,
+  type OrchestrationV2Run,
+  type RunAttemptId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
@@ -57,6 +63,7 @@ export const layerEndedTurns = Layer.effect(
  * wait. The later ones are for a t3 that's behind.
  */
 const CHECKS = ["2 seconds", "5 seconds", "10 seconds", "15 seconds", "30 seconds"] as const;
+const RETRY_LAST = "30 seconds";
 
 type Terminal = EndedTurn["terminal"]["status"];
 const isTerminal = (status: string): status is Terminal =>
@@ -91,6 +98,17 @@ const make = Effect.gen(function* () {
       // completion is left out, as t3 does when it ends a run, so what's stored stays.
       const { delegatedCompletion: _delegatedCompletion, ...stored } = run;
       const completedAt = attempt.completedAt ?? (yield* DateTime.now);
+      const scopeId = records.nodes.find((node) => node.id === turn.rootNodeId)?.checkpointScopeId;
+      // The row can be from before its checkpoint was saved. One that never was isn't taken now: the folder has moved on.
+      const checkpointId =
+        run.checkpointId ??
+        (yield* projections.getThreadRecords(turn.threadId, ["checkpoints"])).checkpoints.find(
+          (checkpoint) =>
+            checkpoint.runId === run.id &&
+            checkpoint.scopeId === scopeId &&
+            checkpoint.ordinalWithinScope === run.ordinal,
+        )?.id ??
+        null;
       const written = yield* eventSink.writeIfRunCurrent({
         threadId: turn.threadId,
         runId: run.id,
@@ -105,9 +123,10 @@ const make = Effect.gen(function* () {
             nodeId: turn.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: yield* DateTime.now,
-            payload: { ...stored, status: attempt.status, completedAt },
+            payload: { ...stored, status: attempt.status, completedAt, checkpointId },
           },
         ],
+        effects: [],
       });
       if (written.committed) yield* report(turn, "put back");
       return true;
@@ -128,6 +147,12 @@ const make = Effect.gen(function* () {
     const providerTurn = records.providerTurns.find(
       (candidate) => candidate.id === turn.terminal.providerTurnId,
     );
+    // A failure is stored as it comes in, and its reset time can be better than the one handed over here.
+    const { turnItems: failures } = yield* projections.getThreadRecords(
+      turn.threadId,
+      ["turnItems"],
+      { turnItemRunIds: [run.id], turnItemTypes: ["error"], turnItemStatuses: ["failed"] },
+    );
     const ended = yield* runExecution.writeMissedEnd({
       run,
       rootNode,
@@ -135,6 +160,9 @@ const make = Effect.gen(function* () {
       providerThread,
       checkpointScope: scope,
       terminal: turn.terminal,
+      failureItemPersisted: failures.some(
+        (item) => item.providerTurnId === turn.terminal.providerTurnId,
+      ),
       ...(providerTurn === undefined || isTerminal(providerTurn.status)
         ? {}
         : {
@@ -157,23 +185,28 @@ const make = Effect.gen(function* () {
       end,
     });
 
+  /** `true`: nothing more to check. */
+  const settled = (turn: EndedTurn, last: boolean) =>
+    settle(turn, last).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("aiva.missed-turn-end.check-failed", {
+          threadId: turn.threadId,
+          runId: turn.runId,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+
   return {
-    check: Effect.fn("aiva.missedTurnEnd.check")(
-      function* (turn: EndedTurn) {
-        for (const [index, wait] of CHECKS.entries()) {
-          yield* Effect.sleep(wait);
-          if (yield* settle(turn, index === CHECKS.length - 1)) return;
-        }
-      },
-      (effect, turn) =>
-        Effect.catchCause(effect, (cause) =>
-          Effect.logWarning("aiva.missed-turn-end.check-failed", {
-            threadId: turn.threadId,
-            runId: turn.runId,
-            cause,
-          }),
-        ),
-    ),
+    check: Effect.fn("aiva.missedTurnEnd.check")(function* (turn: EndedTurn) {
+      for (const [index, wait] of CHECKS.entries()) {
+        yield* Effect.sleep(wait);
+        if (yield* settled(turn, index >= CHECKS.length - 1)) return;
+      }
+      // Only a last check that failed gets here.
+      yield* Effect.sleep(RETRY_LAST);
+      yield* settled(turn, true);
+    }),
   };
 });
 

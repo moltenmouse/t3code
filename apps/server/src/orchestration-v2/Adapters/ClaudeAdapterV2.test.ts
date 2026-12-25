@@ -28834,6 +28834,84 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(layer)),
     );
 
+    it.effect.each(["limit", "signed out", "refused", "compaction", "limit, then more"] as const)(
+      "ends it as what it had recorded: %s",
+      (kind) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const compaction = kind === "compaction";
+          if (compaction) {
+            yield* harness.runtime.startTurn({
+              ...turnInput(harness, yield* DateTime.now),
+              message: { ...turnInput(harness, yield* DateTime.now).message, text: "/compact" },
+            });
+          } else yield* working(harness);
+          const signIn = kind === "signed out" || kind === "refused";
+          const refusal =
+            "Failed to authenticate. API Error: 403 Your organization does not have access to this model.";
+          if (!signIn) {
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "rate_limit_event",
+                rate_limit_info: {
+                  status: "rejected",
+                  rateLimitType: "seven_day",
+                  resetsAt: 1791804000,
+                },
+                uuid: "00000000-0000-4000-8000-000000000991",
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            );
+          }
+          yield* harness.offerAndWait(
+            compaction
+              ? claudeSdkFrame({
+                  type: "system",
+                  subtype: "status",
+                  status: null,
+                  compact_result: "failed",
+                  compact_error: "Could not compact.",
+                  user_message_uuid: harness.promptUuid(0),
+                  uuid: "00000000-0000-4000-8000-000000000992",
+                  session_id: WAKE_NATIVE_SESSION,
+                })
+              : makeAssistantErrorFrame({
+                  uuid: "00000000-0000-4000-8000-000000000992",
+                  error: signIn ? "authentication_failed" : "rate_limit",
+                  ...(kind === "refused" ? { text: refusal } : {}),
+                }),
+          );
+          if (kind === "limit, then more") {
+            yield* harness.offerAndWait(
+              makeAssistantTextFrame({ uuid: "idle-went-on", text: "Going on." }),
+            );
+          }
+          yield* harness.offerAndWait(staleTaskNotificationResult);
+          assert.lengthOf(harness.terminalEvents(), 0);
+          yield* harness.offerAndWait(state("idle"));
+          yield* harness.awaitTerminal(1);
+          const failure = harness.terminalEvents()[0]?.failure;
+          if (kind === "limit, then more") {
+            assert.equal(harness.terminalEvents()[0]?.status, "completed");
+            return;
+          }
+          assert.equal(harness.terminalEvents()[0]?.status, "failed");
+          if (kind === "signed out") {
+            assert.equal(failure?.code, "authentication_failed");
+            assert.match(failure?.message ?? "", /could not authenticate/);
+            return;
+          }
+          if (kind === "refused") {
+            assert.equal(failure?.code, "api_error_403");
+            assert.equal(failure?.message, refusal);
+            return;
+          }
+          assert.equal(failure?.class, "usage_limit");
+          assert.equal(failure?.resetAt, "2026-10-12T11:20:00.000Z");
+          if (compaction) assert.equal(failure?.message, "Could not compact.");
+        }).pipe(Effect.provide(layer)),
+    );
+
     it.effect("says which turn ended when Claude is idle, and when it starts one by itself", () =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarness;

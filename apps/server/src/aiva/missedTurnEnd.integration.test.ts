@@ -13,12 +13,17 @@ import {
   CommandId,
   type EventId,
   MessageId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import {
+  makeProviderFailure,
+  makeProviderFailureTurnItem,
+} from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -37,6 +42,7 @@ import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.t
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as MissedTurnEnd from "./missedTurnEnd.ts";
@@ -128,6 +134,15 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
       Effect.Services<ReturnType<typeof ClaudeAdapterV2.makeClaudeAdapterV2>>
     >();
   let endedTurns: MissedTurnEnd.EndedTurnsShape | undefined;
+  let duringCapture: Effect.Effect<void> = Effect.void;
+  /** Runs what a test wants while t3 takes a turn's checkpoint, once it has read the turn. */
+  const wrapProjectionStore = (
+    store: ProjectionStore.ProjectionStoreV2Shape,
+  ): ProjectionStore.ProjectionStoreV2Shape => ({
+    ...store,
+    getCheckpointCaptureContext: (...args) =>
+      store.getCheckpointCaptureContext(...args).pipe(Effect.tap(() => duringCapture)),
+  });
   const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
       endedTurns = yield* MissedTurnEnd.EndedTurns;
@@ -224,7 +239,10 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     /** Claude takes the newest prompt up. */
     const answers = (text: string) => says(text, { user_message_uuid: prompts.at(-1) });
     /** What the fault did to a run: its row written back as it was while it ran. */
-    const setBack = Effect.fnUntraced(function* (id: string) {
+    const setBack = Effect.fnUntraced(function* (
+      id: string,
+      also: Partial<OrchestrationV2Run> = {},
+    ) {
       const run = (yield* projection).runs.find((candidate) => candidate.userMessageId === id);
       assert.ok(run !== undefined);
       assert.equal(run.status, "completed");
@@ -239,7 +257,7 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
             nodeId: run.rootNodeId!,
             providerInstanceId: run.providerInstanceId,
             occurredAt: yield* DateTime.now,
-            payload: { ...run, status: "running", completedAt: null },
+            payload: { ...run, status: "running", completedAt: null, ...also },
           },
         ],
       });
@@ -252,22 +270,30 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
       claude,
       answers,
       setBack,
+      write: (event: Omit<OrchestrationV2DomainEvent, "id">) =>
+        eventSink.write({
+          events: [{ ...event, id: "event:test" as EventId } as OrchestrationV2DomainEvent],
+        }),
       endedTurns: endedTurns!,
       prompts,
+      duringCapture: (effect: Effect.Effect<void>) => {
+        duringCapture = effect;
+      },
     };
   });
-  return { world, registry };
+  return { world, registry, wrapProjectionStore };
 });
 
 type World = Effect.Success<Effect.Success<ReturnType<typeof makeWorld>>["world"]>;
 const inWorld = <E>(test: (world: World) => Effect.Effect<void, E>) =>
   Effect.gen(function* () {
-    const { world, registry } = yield* makeWorld();
+    const { world, registry, wrapProjectionStore } = yield* makeWorld();
     yield* Effect.flatMap(world, test).pipe(
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry({ name: "missed-turn-end" }, registry, {
           runEffectWorker: false,
           runContinuationWorker: true,
+          wrapProjectionStore,
         }),
       ),
     );
@@ -307,6 +333,59 @@ it.effect("24 December: a turn put back to working ends once Claude is idle", ()
       );
       assert.equal(yield* t3.statusOf("person"), "running");
       assert.lengthOf(t3.prompts, 2);
+    }),
+  ),
+);
+
+it.effect("a turn put back after its checkpoint was saved keeps that one", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.claude(t3.answers("Done."), result());
+      const first = Effect.map(t3.projection, ({ runs }) =>
+        runs.find((run) => run.userMessageId === "first"),
+      );
+      const checkpointId = (yield* first)?.checkpointId;
+      assert.isString(checkpointId);
+      yield* t3.setBack("first", { checkpointId: null });
+      assert.isNull((yield* first)?.checkpointId);
+      yield* t3.send("person");
+
+      yield* t3.claude(state("idle"));
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.equal((yield* first)?.status, "completed");
+      assert.equal((yield* first)?.checkpointId, checkpointId);
+      assert.equal(yield* t3.statusOf("person"), "running");
+    }),
+  ),
+);
+
+it.effect("24 December: a turn put back before its checkpoint was saved ends without one", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.send("person");
+      let captures = 0;
+      // The order it had that night: the end, then the old row, then the checkpoint, which gives up.
+      t3.duringCapture(
+        Effect.suspend(() =>
+          ++captures === 1 ? t3.setBack("first").pipe(Effect.orDie) : Effect.void,
+        ),
+      );
+      yield* t3.claude(t3.answers("Done."), result(), state("idle"));
+      const first = Effect.map(t3.projection, ({ runs }) =>
+        runs.find((run) => run.userMessageId === "first"),
+      );
+      assert.equal(captures, 1);
+      assert.equal((yield* first)?.status, "running");
+
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.equal((yield* first)?.status, "completed");
+      assert.isNull((yield* first)?.checkpointId);
+      assert.equal(captures, 1);
+      assert.equal(yield* t3.statusOf("person"), "running");
     }),
   ),
 );
@@ -394,6 +473,66 @@ it.effect("a turn whose end t3 never wrote is ended in full, once t3 has had its
         "completed",
       );
       assert.notEqual(yield* t3.statusOf("person"), "queued");
+    }),
+  ),
+);
+
+it.effect("a usage limit t3 stored keeps its reset time when its turn is ended", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.claude(t3.answers("Working."));
+      const { runs, attempts, providerTurns } = yield* t3.projection;
+      const run = runs[0]!;
+      const attempt = attempts.find((candidate) => candidate.id === run.activeAttemptId)!;
+      const failure = makeProviderFailure({ class: "usage_limit", message: "Limit reached." });
+      const terminal = {
+        type: "turn.terminal",
+        driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+        providerThreadId: attempt.providerThreadId,
+        providerTurnId: providerTurns.find((turn) => turn.runAttemptId === attempt.id)!.id,
+        runOrdinal: run.ordinal,
+        status: "failed",
+        failure,
+        failureItemOrdinal: 900,
+        threadDisposition: "reusable",
+      } as const;
+      const now = yield* DateTime.now;
+      const resetAt = DateTime.formatIso(DateTime.add(now, { days: 2 }));
+      // Written as the limit came in, with a reset time t3 found out itself; only the turn's end is missing.
+      yield* t3.write({
+        type: "turn-item.updated",
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: makeProviderFailureTurnItem({
+          ...terminal,
+          threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          itemOrdinal: 900,
+          failure: { ...failure, resetAt },
+          occurredAt: now,
+        }),
+      });
+      yield* t3.endedTurns.offer({
+        threadId,
+        runId: run.id,
+        attemptId: attempt.id,
+        rootNodeId: run.rootNodeId!,
+        terminal,
+      });
+      yield* t3.settle;
+      yield* TestClock.adjust("70 seconds");
+      yield* t3.settle;
+      assert.equal(yield* t3.statusOf("first"), "failed");
+      const errors = (yield* t3.projection).turnItems.filter((item) => item.type === "error");
+      assert.deepEqual(
+        errors.map((item) => item.failure?.resetAt),
+        [resetAt],
+      );
     }),
   ),
 );

@@ -715,6 +715,7 @@ export interface RunExecutionServiceV2Shape {
     readonly checkpointScope: OrchestrationV2CheckpointScope;
     readonly abandonedProviderTurn?: OrchestrationV2ProviderTurn;
     readonly terminal: ProviderTerminalEvent;
+    readonly failureItemPersisted: boolean;
   }) => Effect.Effect<
     boolean,
     EventSink.EventSinkV2Error | ProjectionStoreV2Error | IdAllocator.IdAllocatorV2Error
@@ -1144,7 +1145,6 @@ export const layer: Layer.Layer<
             activeAttemptId: input.attempt.id,
             expectedStatus: input.run.status,
           },
-          failureItemPersisted: false,
           refreshAfterTurn: Effect.void,
         }),
       forkBaseline: (input) =>

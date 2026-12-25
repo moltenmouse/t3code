@@ -1,6 +1,7 @@
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { aivaServerAllowRules } from "../../aiva/accessLevels.ts";
 import { aivaClaudeQueryOptions } from "../../aiva/threadConfig.ts";
+import { claudeRecordedFailure } from "../../aiva/claudeRecordedFailure.ts";
 import * as MissedTurnEnd from "../../aiva/missedTurnEnd.ts";
 import { aivaFullAccessApproves } from "../../aiva/approvals.ts";
 import { aivaSendToUserInstructions } from "../../aiva/sendToUserInstructions.ts";
@@ -5852,6 +5853,9 @@ interface ActiveClaudeTurnContext {
     readonly type: string | null;
     readonly resetAt: string | null;
   } | null;
+  // Aiva P52: what Claude's latest own message said went wrong; undefined before the first.
+  latestAssistantError: SDKAssistantMessage["error"] | null | undefined;
+  latestAssistantText: string;
   // Set while this turn's latest compaction status reports a failure, with
   // Claude's error text when it sent one.
   compactionFailure: { readonly message: string | undefined } | null;
@@ -11320,10 +11324,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               runId: context.input.runId,
               providerTurnId: context.providerTurnId,
             });
+            const failure = claudeRecordedFailure(context);
             yield* finalizeActiveTurn({
               context,
-              status: "completed",
+              status: failure === null ? "completed" : "failed",
               completedAt: yield* DateTime.now,
+              ...(failure === null ? {} : { failure }),
             });
           }
           yield* offerEndedTurn(query.nativeThreadId);
@@ -12330,6 +12336,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               // Subagent uuids exist only in the sidechain transcript, so resume and fork cannot target them.
               context.nativeMessageCursor = message.uuid;
+              context.latestAssistantError = message.error ?? null;
+              context.latestAssistantText = textFromClaudeContent(message.message.content);
               context.latestAssistantRateLimit =
                 message.error === "rate_limit" ? { type: null, resetAt: null } : null;
               if (message.error === "rate_limit" && isClaudeBlockedAssistantRateLimit(message)) {
@@ -15185,6 +15193,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               rejectedRateLimitTypes: new Set(),
               rateLimitResetTimes: new Map(),
               latestAssistantRateLimit: null,
+              latestAssistantError: undefined,
+              latestAssistantText: "",
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],
