@@ -15,6 +15,7 @@ import {
   MessageId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  RunId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -135,6 +136,7 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     >();
   let endedTurns: MissedTurnEnd.EndedTurnsShape | undefined;
   let duringCapture: Effect.Effect<void> = Effect.void;
+  let duringWithdrawal: Effect.Effect<void> | undefined;
   /** Runs what a test wants while t3 takes a turn's checkpoint, once it has read the turn. */
   const wrapProjectionStore = (
     store: ProjectionStore.ProjectionStoreV2Shape,
@@ -142,6 +144,15 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     ...store,
     getCheckpointCaptureContext: (...args) =>
       store.getCheckpointCaptureContext(...args).pipe(Effect.tap(() => duringCapture)),
+    getThreadRecords: (id, fields, filter) =>
+      store.getThreadRecords(id, fields, filter).pipe(
+        Effect.tap(() => {
+          const effect = duringWithdrawal;
+          if (effect === undefined || filter?.messageRunIds === undefined) return Effect.void;
+          duringWithdrawal = undefined;
+          return effect;
+        }),
+      ),
   });
   const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
@@ -203,22 +214,29 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
       createdBy: "user",
       creationSource: "web",
     });
+    let written = 0;
     const projection = orchestrator.getThreadProjection(threadId);
     /** A person's message, sent the way the app does when the session is busy. */
-    const send = (id: string) =>
-      orchestrator
-        .dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(id),
-          threadId,
-          messageId: MessageId.make(id),
-          text: `Message ${id}`,
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
-        })
-        .pipe(Effect.andThen(worker.drain()));
+    const dispatch = (id: string) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(id),
+        threadId,
+        messageId: MessageId.make(id),
+        text: `Message ${id}`,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    const send = (id: string) => Effect.andThen(dispatch(id), worker.drain());
+    const withdraw = (runId: RunId) =>
+      orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("mcp:withdraw"),
+        threadId,
+        runId,
+      });
     const statusOf = (find: string | ((run: OrchestrationV2Run) => boolean)) =>
       Effect.map(
         projection,
@@ -264,7 +282,9 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     });
     return {
       projection,
+      dispatch,
       send,
+      withdraw,
       statusOf,
       settle,
       claude,
@@ -272,12 +292,17 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
       setBack,
       write: (event: Omit<OrchestrationV2DomainEvent, "id">) =>
         eventSink.write({
-          events: [{ ...event, id: "event:test" as EventId } as OrchestrationV2DomainEvent],
+          events: [
+            { ...event, id: `event:test:${++written}` as EventId } as OrchestrationV2DomainEvent,
+          ],
         }),
       endedTurns: endedTurns!,
       prompts,
       duringCapture: (effect: Effect.Effect<void>) => {
         duringCapture = effect;
+      },
+      duringWithdrawal: (effect: Effect.Effect<void>) => {
+        duringWithdrawal = effect;
       },
     };
   });
@@ -473,6 +498,119 @@ it.effect("a turn whose end t3 never wrote is ended in full, once t3 has had its
         "completed",
       );
       assert.notEqual(yield* t3.statusOf("person"), "queued");
+    }),
+  ),
+);
+
+it.effect("25 December: a turn that runs while a report of it is withdrawn ends as it should", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.dispatch("first");
+      const first = Effect.map(t3.projection, ({ runs }) =>
+        runs.find((run) => run.userMessageId === "first")!,
+      );
+      const run = yield* first;
+      assert.equal(run.status, "starting");
+      const now = yield* DateTime.now;
+      const at = { threadId, providerInstanceId: run.providerInstanceId, occurredAt: now };
+      const report = {
+        ...run,
+        id: RunId.make("run:report"),
+        ordinal: 2,
+        userMessageId: MessageId.make("report"),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "queued" as const,
+        queuePosition: 1,
+      };
+      const generation = 1;
+      yield* t3.write({
+        ...at,
+        type: "run.updated",
+        runId: run.id,
+        payload: {
+          ...run,
+          delegatedCompletion: {
+            disposition: "open",
+            nextGeneration: 2,
+            delivery: { generation, messageId: report.userMessageId, taskIds: [] },
+          },
+        },
+      });
+      yield* t3.write({ ...at, type: "run.updated", runId: report.id, payload: report });
+      yield* t3.write({
+        ...at,
+        type: "message.updated",
+        runId: report.id,
+        payload: {
+          id: report.userMessageId,
+          threadId,
+          runId: report.id,
+          nodeId: null,
+          role: "user",
+          createdBy: "agent",
+          creationSource: "mcp",
+          text: "A task is done.",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          delegatedCompletion: { parentRunId: run.id, generation, taskIds: [] },
+        },
+      });
+      // The withdrawal has read the turn as it starts. The turn runs and ends before that's written; what Claude says
+      // of it waits, as t3 stores a turn's first event under the lock the withdrawal holds.
+      t3.duringWithdrawal(
+        Effect.gen(function* () {
+          yield* t3.settle;
+          assert.equal((yield* first).status, "running");
+          yield* t3.claude(t3.answers("Done."), result(), state("idle"));
+          assert.equal((yield* first).status, "running");
+        }).pipe(Effect.orDie),
+      );
+      yield* t3.withdraw(report.id);
+      assert.equal((yield* first).delegatedCompletion?.disposition, "disposed");
+      yield* t3.settle;
+      assert.equal((yield* first).status, "completed");
+      assert.isNotNull((yield* first).startedAt);
+      yield* t3.send("person");
+      assert.equal(yield* t3.statusOf("person"), "running");
+    }),
+  ),
+);
+
+it.effect("25 December: a turn put back to starting while it ran ends once Claude is idle", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      const first = Effect.map(t3.projection, ({ runs }) =>
+        runs.find((run) => run.userMessageId === "first")!,
+      );
+      const run = yield* first;
+      assert.equal(run.status, "running");
+      // What a command that read it before it ran wrote over it.
+      yield* t3.write({
+        type: "run.updated",
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: yield* DateTime.now,
+        payload: { ...run, status: "starting", startedAt: null },
+      });
+      yield* t3.send("person");
+      yield* t3.claude(t3.answers("Done."), result(), state("idle"));
+      // t3's own end is refused: it expects a running turn.
+      assert.equal((yield* first).status, "starting");
+      assert.equal(yield* t3.statusOf("person"), "queued");
+      yield* TestClock.adjust("60 seconds");
+      yield* t3.settle;
+      assert.equal((yield* first).status, "starting");
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.isNotNull((yield* first).checkpointId);
+      assert.equal((yield* first).status, "completed");
+      assert.equal(yield* t3.statusOf("person"), "running");
     }),
   ),
 );
