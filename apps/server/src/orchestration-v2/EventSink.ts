@@ -28,6 +28,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import { loadAivaSettings } from "../aiva/settings.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
@@ -500,6 +501,36 @@ const layerBase: Layer.Layer<
       );
     });
 
+    // aiva P52: a run's end is written without its thread's lock, so a command can still hold the run as it
+    // worked. Of that only its delegated completion is written; a new attempt, or a setup tried again, reopens it.
+    const keepEndedRuns = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+      Effect.forEach(events, (event) =>
+        Effect.gen(function* () {
+          if (
+            event.type !== "run.updated" ||
+            !["starting", "running", "waiting"].includes(event.payload.status) ||
+            loadAivaSettings() === null
+          )
+            return event;
+          const ended = yield* sql`
+            SELECT 1 FROM orchestration_v2_projection_runs
+            WHERE run_id = ${event.payload.id}
+              AND thread_id = ${event.threadId}
+              AND status IN ('completed', 'interrupted', 'failed', 'cancelled')
+              AND json_extract(payload_json, '$.activeAttemptId') IS ${event.payload.activeAttemptId}
+          `;
+          if (ended.length === 0) return event;
+          yield* Effect.logWarning("aiva.ended-run.kept").pipe(
+            Effect.annotateLogs({
+              threadId: event.threadId,
+              runId: event.payload.id,
+              status: event.payload.status,
+            }),
+          );
+          return (yield* updateDelegatedCompletionOnly([event], () => true))[0]!;
+        }),
+      );
+
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] &
         Pick<Parameters<EventSinkV2Shape["write"]>[0], "moveTurnItemToEnd">,
@@ -859,9 +890,11 @@ const layerBase: Layer.Layer<
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
-            runId === undefined
-              ? input.events
-              : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+            yield* keepEndedRuns(
+              runId === undefined
+                ? input.events
+                : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+            ),
           );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
