@@ -10,6 +10,8 @@ import * as DateTime from "effect/DateTime";
 import {
   aivaPersonFirst,
   aivaReportText,
+  aivaResultText,
+  aivaRunsBeforeQuiet,
   aivaWithdrawnWake,
   isAivaQuietSend,
 } from "./reportQueue.ts";
@@ -70,6 +72,47 @@ describe("the queue", () => {
   });
 });
 
+describe("a task that ended in a turn for others' mail", () => {
+  const run = (ordinal: number, message: string, status = "completed") =>
+    ({
+      id: `r${ordinal}`,
+      ordinal,
+      status,
+      startedAt: DateTime.makeUnsafe(ordinal),
+      userMessageId: `message:mcp:test:thread-send:${message}`,
+    }) as unknown as OrchestrationV2Run;
+  const ids = (runs: ReadonlyArray<OrchestrationV2Run>) => runs.map((row) => String(row.id));
+
+  it("still has what it said before, back to its last turn with another cause", () => {
+    const runs = [
+      run(1, "task"),
+      run(2, "aiva-wake-ci"),
+      run(3, "monitor"),
+      run(4, "aiva-quiet-a", "failed"),
+      run(5, "aiva-quiet-b"),
+    ];
+    const before = (last: OrchestrationV2Run, enabled = true) =>
+      ids(aivaRunsBeforeQuiet(last, runs, new Set(["r3"]), enabled));
+    assert.deepEqual(before(runs[4]!), ["r4", "r2"]);
+    assert.deepEqual(before(runs[3]!), ["r2"]);
+    assert.deepEqual(before(runs[1]!), []);
+    assert.deepEqual(before(runs[4]!, false), []);
+  });
+
+  it("has the newest first, and nothing for a turn that said nothing", () => {
+    const said = (text: string, messageId: string | null = "m") => ({
+      text,
+      messageId,
+      turnItemId: null,
+    });
+    assert.equal(
+      aivaResultText(said("Tests pass."), [said("No result.", null), said("Fixed it.")]),
+      "Tests pass.\n\nBefore that, for the same task:\nFixed it.",
+    );
+    assert.equal(aivaResultText(said("Done."), []), "Done.");
+  });
+});
+
 describe("a report's text", () => {
   const task = (
     id: string,
@@ -120,6 +163,35 @@ describe("a report's text", () => {
     assert.include(report, "- t2 [failed]: Disk full.");
     assert.include(report, "- t3 [completed]: I'm stuck here.");
     assert.include(report, "in child thread thread:bob [completed]:\nBob, elsewhere.");
+  });
+
+  it("has a child's newest completed result too when its newest one isn't, and says once where the rest is", () => {
+    const tasks = [
+      task("t1", "ann", 1, "An early try. It was wrong."),
+      task("t2", "ann", 2, "The real result.\nAll of it."),
+      task("t3", "ann", 3, "The provider failed.", "failed"),
+      task("t4", "ann", 4, "Child task ended with status interrupted.", "interrupted"),
+      task("t5", "bob", 5, "Bob's first."),
+      task("t6", "bob", 6, "Bob's second."),
+      task("t7", "cyd", 7, "Only failed.", "failed"),
+    ];
+    const report = text(...tasks);
+    assert.include(report, "[interrupted]:\nChild task ended with status interrupted.");
+    assert.include(report, "Its newest completed result, t2:\nThe real result.\nAll of it.");
+    assert.include(report, "- t3 [failed]: The provider failed.");
+    assert.include(report, "- t1 [completed]\n");
+    assert.notInclude(report, "- t2 ");
+    assert.lengthOf(report.split("full text").slice(1), 1);
+    assert.include(report, "child_read");
+    assert.notInclude(text(tasks[6]!), "full text");
+    // Both in the same room.
+    const long = text(
+      task("t1", "ann", 1, `Real: ${"é".repeat(9_000)}`),
+      task("t2", "ann", 2, `Broke: ${"é".repeat(9_000)}`, "failed"),
+    );
+    assert.include(long, "Real: ");
+    assert.include(long, "Broke: ");
+    assert.isBelow(Buffer.byteLength(long), 16_000 + 1_000);
   });
 
   it("leaves the text to t3 without aiva.json", () => {

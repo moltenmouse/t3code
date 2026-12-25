@@ -9,6 +9,7 @@ import { afterAll, assert, beforeAll, it } from "@effect/vitest";
 import { RunId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
+import { queuedRunsInDeliveryOrder } from "../orchestration-v2/QueuedRunOrder.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { layerReportQueue, makeWorld } from "./reportQueue.testkit.ts";
 
@@ -99,18 +100,89 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
-    it.effect("ends a turn that ended as it was given a task", () =>
+    it.effect(
+      "gets one result, under one task, of a message a quiet turn ended without taking",
+      () =>
+        Effect.gen(function* () {
+          const world = yield* working("race", ["ann", "bob", "cyd", "dan"]);
+          for (const [index, { how, ends }] of [
+            { how: "written", ends: "before t3 commits it" },
+            { how: "written", ends: "before the provider has it" },
+            { how: "queued", ends: "before t3 commits it" },
+            { how: "queued", ends: "before the provider has it" },
+          ].entries()) {
+            const { threadId } = world.children[index]!;
+            const before = (yield* world.read(world.parent)).subagents.length;
+            const quiet = yield* world.send(threadId, "quiet", "You have mail.");
+            yield* world.play(quiet, "running");
+            yield* world.open(quiet);
+            const queued =
+              how === "queued"
+                ? // Another model has t3 look at the provider as it moves the message into the turn.
+                  yield* world.send(
+                    threadId,
+                    "person",
+                    `Do ${index}.`,
+                    "queue_after_active",
+                    "gpt-5.4-mini",
+                  )
+                : undefined;
+            const end = world.play(quiet, "completed", `Answered the mail ${index}.`);
+            if (ends === "before t3 commits it") yield* world.during(end);
+            if (queued === undefined)
+              yield* world.send(threadId, "parent", `Do ${index}.`, { steer: quiet.id });
+            else
+              yield* world.orchestrator.dispatch({
+                type: "queued-message.promote-to-steer",
+                commandId: world.commandId(),
+                threadId,
+                queuedRunId: queued.id,
+                targetRunId: quiet.id,
+              });
+            assert.isTrue(yield* world.happened);
+            assert.equal(
+              (yield* world.read(threadId)).messages.find((row) => row.text === `Do ${index}.`)
+                ?.runId,
+              quiet.id,
+            );
+            if (ends === "before the provider has it") yield* end;
+            // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- t3 must do nothing about the ended turn yet; no event marks that.
+            yield* Effect.sleep("300 millis");
+            yield* world.deliver;
+            // The provider had ended that turn: t3 sent the message again, as a turn of its own.
+            const { runs, messages } = yield* world.read(threadId);
+            const again = runs.find(
+              (run) =>
+                run.id === messages.find((row) => row.text === `Do ${index}.`)?.runId &&
+                run.id !== quiet.id,
+            );
+            assert.isDefined(again, `${how}, ends ${ends}`);
+            yield* world.play(again!, "running");
+            yield* world.play(again!, "completed", `Did ${index}.`);
+            yield* reported(world, `Did ${index}.`);
+            const { subagents } = yield* world.read(world.parent);
+            assert.lengthOf(subagents, before + 1, `${how}, ends ${ends}`);
+            assert.notInclude(
+              subagents.map((task) => task.result).join(),
+              `Answered the mail ${index}.`,
+            );
+          }
+        }),
+    );
+
+    it.effect("sees a quiet turn that was given a task wait, as any task's", () =>
       Effect.gen(function* () {
-        const world = yield* working("race", ["ann"]);
+        const world = yield* working("waiting", ["ann"]);
         const run = yield* world.send(world.children[0]!.threadId, "quiet", "You have mail.");
         yield* world.play(run, "running");
-        const running = (yield* world.read(run.threadId)).runs.find((row) => row.id === run.id)!;
-        yield* world.play(run, "completed", "Done.");
-        // What a steer read a moment ago, committed now.
-        yield* world.giveTask(running, "node:late");
-        const after = (yield* world.read(run.threadId)).runs.find((row) => row.id === run.id)!;
-        assert.equal(after.status, "completed");
-        assert.equal(after.delegatedTaskId, "node:late");
+        yield* world.steer(run, "parent", "And do this.");
+        yield* world.play(run, "waiting", "Done, soon.");
+        yield* world.until(
+          "the task waits",
+          world
+            .read(world.parent)
+            .pipe(Effect.map((parent) => parent.subagents.at(-1)?.status === "waiting")),
+        );
       }),
     );
 
@@ -211,6 +283,40 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect("keeps a person's message with their others when it's moved before a report", () =>
+      Effect.gen(function* () {
+        const world = yield* working("moved", ["ann"]);
+        yield* turnOf(world, world.children[0]!.threadId, "parent", "Ann is done.");
+        yield* reported(world, "Ann is done.");
+        const queue = (from: "person" | "agent", text: string) =>
+          world.send(world.parent, from, text, "queue_after_active");
+        const one = yield* queue("person", "One.");
+        const two = yield* queue("person", "Two.");
+        const agent = yield* queue("agent", "From an agent.");
+        const report = (yield* world.waitingReports)[0]!.run.id;
+        const order = world
+          .read(world.parent)
+          .pipe(
+            Effect.map((parent) => queuedRunsInDeliveryOrder(parent).map((run) => String(run.id))),
+          );
+        assert.deepEqual(yield* order, [one.id, two.id, report, agent.id]);
+        for (const [moving, expected] of [
+          [one, [two.id, one.id, report, agent.id]],
+          // The last of theirs is there already.
+          [one, [two.id, one.id, report, agent.id]],
+        ] as const) {
+          yield* world.orchestrator.dispatch({
+            type: "queued-run.reorder",
+            commandId: world.commandId(),
+            threadId: world.parent,
+            runId: moving.id,
+            beforeRunId: report,
+          });
+          assert.deepEqual(yield* order, [...expected]);
+        }
+      }),
+    );
+
     it.effect("gets a result that comes while it reads a report in the next one", () =>
       Effect.gen(function* () {
         const world = yield* working("during", ["ann", "bob", "cyd"]);
@@ -257,6 +363,161 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
         );
         assert.lengthOf(yield* world.waitingReports, 0);
         assert.lengthOf(heard, 1);
+      }),
+    );
+
+    it.effect("wakes for a report when another is held since its turn failed, and hears both", () =>
+      Effect.gen(function* () {
+        const world = yield* working("held", ["ann", "bob"]);
+        const [ann, bob] = world.children;
+        const slow = yield* world.send(bob!.threadId, "parent", "Take your time.");
+        yield* world.play(slow, "running");
+        yield* world.play(world.turn, "completed", "Asked Bob.");
+        const turn = yield* world.seedRun(world.parent, 3, "running");
+        yield* turnOf(world, ann!.threadId, "parent", "Ann is done.");
+        yield* reported(world, "Ann is done.");
+        yield* world.play(turn, "failed", undefined, "provider");
+        yield* world.until(
+          "t3 holds the queue",
+          world.waitingReports.pipe(Effect.map((all) => all[0]?.run.queueHeld === true)),
+        );
+        yield* world.play(slow, "completed", "Bob is done.");
+        const heard: Array<string> = [];
+        let last = turn;
+        for (let turns = 0; turns < 2; turns += 1) {
+          last = yield* world.nextStarted(last);
+          const { messages } = yield* world.read(world.parent);
+          heard.push(messages.find((row) => row.id === last.userMessageId)!.text);
+          yield* world.play(last, "running");
+          yield* world.play(last, "completed", "Read.");
+        }
+        assert.include(heard[0], "Bob is done.");
+        assert.include(heard[1], "Ann is done.");
+      }),
+    );
+
+    it.effect("wakes for a report when a restart holds another", () =>
+      Effect.gen(function* () {
+        const world = yield* working("restart", ["ann", "bob"]);
+        const [ann, bob] = world.children;
+        const slow = yield* world.send(bob!.threadId, "parent", "Take your time.");
+        yield* world.play(slow, "running");
+        yield* world.play(world.turn, "completed", "Asked Bob.");
+        const turn = yield* world.send(world.parent, "person", "Go on.");
+        yield* world.play(turn, "running");
+        yield* turnOf(world, ann!.threadId, "parent", "Ann is done.");
+        yield* reported(world, "Ann is done.");
+        yield* world.open(turn);
+        yield* world.restart;
+        const [held] = yield* world.waitingReports;
+        assert.isTrue(held?.run.queueHeld);
+        yield* world.play(slow, "completed", "Bob is done.");
+        const heard: Array<string> = [];
+        let last = turn;
+        for (let turns = 0; turns < 2; turns += 1) {
+          last = yield* world.nextStarted(last);
+          const { messages } = yield* world.read(world.parent);
+          heard.push(messages.find((row) => row.id === last.userMessageId)!.text);
+          yield* world.play(last, "running");
+          yield* world.play(last, "completed", "Read.");
+        }
+        assert.include(heard[0], "Bob is done.");
+        assert.include(heard[1], "Ann is done.");
+      }),
+    );
+
+    it.effect("gets a child's result only once the child has heard all it waits for", () =>
+      Effect.gen(function* () {
+        const world = yield* working("nested", ["cat"]);
+        const cat = world.children[0]!.threadId;
+        const [before] = (yield* world.read(cat)).runs;
+        const [ga, gb, gc] = yield* Effect.forEach(["ga", "gb", "gc"], (title) =>
+          world.child(title, before!),
+        );
+        const reads = Effect.fn("reads")(function* (after: Parameters<World["nextStarted"]>[0]) {
+          const run = yield* world.nextStarted(after);
+          yield* world.play(run, "running");
+          return run;
+        });
+        // Mail from others has Cat ask Gc. Then the parent asks Cat, which asks Ga, and Gb when Ga is done.
+        const quiet = yield* world.send(cat, "quiet", "You have mail.");
+        yield* world.play(quiet, "running");
+        const forMail = yield* world.send(gc!.threadId, "agent", "Look at this mail.");
+        yield* world.play(quiet, "completed", "Asked Gc.");
+        const asked = yield* world.send(cat, "parent", "Build it.");
+        yield* world.play(asked, "running");
+        const first = yield* world.send(ga!.threadId, "agent", "Build half.");
+        yield* world.play(asked, "completed", "Waiting for Ga.");
+        yield* world.play(first, "completed", "Ga's half.");
+        const second = yield* reads(asked);
+        const last = yield* world.send(gb!.threadId, "agent", "Build the other half.");
+        yield* world.play(second, "completed", "Waiting for Gb.");
+        // Both end, Gc first, while Cat reads more mail.
+        const busy = yield* world.send(cat, "quiet", "You have more mail.");
+        yield* world.play(busy, "running");
+        for (const [run, says] of [
+          [forMail, "Gc read it."],
+          [last, "Gb's half."],
+        ] as const) {
+          yield* world.play(run, "completed", says);
+          yield* world.until(
+            `Cat is told "${says}"`,
+            world
+              .reportsWaitingIn(cat)
+              .pipe(Effect.map((all) => all.some(({ message }) => message.text.includes(says)))),
+          );
+        }
+        yield* world.play(busy, "completed", "Read more mail.");
+        let turn = busy;
+        for (const _ of [forMail, last]) {
+          turn = yield* reads(turn);
+          const { messages } = yield* world.read(cat);
+          const { text } = messages.find((row) => row.id === turn.userMessageId)!;
+          assert.lengthOf(yield* world.waitingReports, 0);
+          yield* world.play(
+            turn,
+            "completed",
+            text.includes("Gb's half.") ? "Both halves are built." : "Gc read the mail.",
+          );
+          if (text.includes("Gb's half.")) break;
+        }
+        yield* reported(world, "Both halves are built.");
+      }),
+    );
+
+    it.effect("gets what a child says of its own work that ended in a turn for others' mail", () =>
+      Effect.gen(function* () {
+        const world = yield* working("background", ["ann", "bob"]);
+        for (const [index, { threadId }] of world.children.entries()) {
+          const asked = yield* world.send(threadId, "parent", "Run the tests.");
+          yield* world.play(asked, "running");
+          yield* world.background(asked, true);
+          // Mail starts its turn at once, or waits for the one that asks for the tests.
+          const queued =
+            index === 0
+              ? undefined
+              : yield* world.send(threadId, "quiet", "You have mail.", "queue_after_active");
+          yield* world.play(asked, "completed", `Fixed ${index}. The tests are running.`);
+          const mail =
+            queued === undefined
+              ? yield* world.send(threadId, "quiet", "You have mail.")
+              : yield* world.nextStarted(asked);
+          yield* world.play(mail, "running");
+          yield* world.background(asked, false);
+          yield* world.play(mail, "completed", `Answered Bob. Tests ${index} pass.`);
+          yield* reported(world, `Tests ${index} pass.`);
+          yield* reported(world, `Fixed ${index}.`);
+          // It owes nothing now: the next mail is its own business again.
+          const tasks = (yield* world.read(world.parent)).subagents.length;
+          yield* turnOf(world, threadId, "quiet", `Mail ${index}.`);
+          yield* turnOf(world, threadId, "parent", `More ${index}.`);
+          yield* reported(world, `More ${index}.`);
+          assert.lengthOf((yield* world.read(world.parent)).subagents, tasks + 1);
+          assert.notInclude(
+            (yield* world.waitingReports).map(({ message }) => message.text).join(),
+            `Mail ${index}.`,
+          );
+        }
       }),
     );
   },

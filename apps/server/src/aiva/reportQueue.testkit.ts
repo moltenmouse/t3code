@@ -38,9 +38,11 @@ import * as ServerConfig from "../config.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderContinuationService from "../orchestration-v2/ProviderContinuationService.ts";
+import * as ProviderRuntimeRecoveryService from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderTurnStartServiceTestkit from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
@@ -108,6 +110,7 @@ const orchestrationAdapter = {
           lastError: null,
         },
         events: Stream.never,
+        steerTurn: () => Effect.void,
       })),
     ),
 } as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
@@ -125,11 +128,19 @@ const providerInstance = {
   textGeneration: {} as ProviderInstance["textGeneration"],
 } satisfies ProviderInstance;
 
+/** Something that happens while t3 dispatches: as it next looks at the provider. */
+let meanwhile: Effect.Effect<unknown> | undefined;
+const look = Effect.suspend(() => {
+  const event = meanwhile ?? Effect.void;
+  meanwhile = undefined;
+  return event;
+});
+
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
-      Effect.succeed(instanceId === providerInstance.instanceId ? providerInstance : undefined),
+      Effect.as(look, instanceId === providerInstance.instanceId ? providerInstance : undefined),
     listInstances: Effect.succeed([providerInstance]),
     listUnavailable: Effect.succeed([]),
     streamChanges: Stream.empty,
@@ -177,7 +188,7 @@ const makeLayer = <E, R>(layerDatabase: Layer.Layer<SqlClient.SqlClient, E, R>) 
     Layer.provide(layerDatabase),
     Layer.provide(layerCheckpointStoreTest),
     Layer.provide(layerServerConfig),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
     Layer.provide(layerTestProviderInstanceRegistry),
     Layer.provide(layerPlatformTest),
   );
@@ -197,6 +208,10 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
   const sink = yield* EventSink.EventSinkV2;
   const projects = yield* ProjectService.ProjectService;
   const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+  const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+  const threadIds: Array<ThreadId> = [];
   const parent = ThreadId.make(`thread:${name}`);
   const projectId = ProjectId.make(`project:${name}`);
   let count = 0;
@@ -238,6 +253,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     run: OrchestrationV2Run,
     status: OrchestrationV2Run["status"],
     text?: string,
+    failure?: "provider",
   ) {
     const now = yield* DateTime.now;
     const current = (yield* read(run.threadId)).runs.find((row) => row.id === run.id) ?? run;
@@ -245,7 +261,19 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     const messageId = MessageId.make(next("answer"));
     // A provider run writes the run as it had it, without its cohort (RunExecutionService).
     const { delegatedCompletion: _cohort, ...started } = run;
+    const { providerTurns } = yield* read(run.threadId);
     yield* write([
+      ...(status === "running"
+        ? []
+        : providerTurns
+            .filter(
+              (turn) => turn.runAttemptId === run.activeAttemptId && turn.status === "running",
+            )
+            .map((turn) => ({
+              ...at,
+              type: "provider-turn.updated" as const,
+              payload: { ...turn, status: "completed" as const, completedAt: now },
+            }))),
       ...(text === undefined
         ? []
         : [
@@ -289,6 +317,37 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
                 messageId,
                 text,
                 streaming: false,
+              },
+            },
+          ]),
+      ...(failure === undefined
+        ? []
+        : [
+            {
+              ...at,
+              type: "turn-item.updated" as const,
+              payload: {
+                id: TurnItemId.make(next("item")),
+                threadId: run.threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: run.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: run.ordinal * 100 + 60,
+                status: "failed" as const,
+                title: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                type: "error" as const,
+                failure: {
+                  class: "provider_error" as const,
+                  message: "The connection was lost.",
+                  code: null,
+                  retryable: null,
+                },
               },
             },
           ]),
@@ -380,15 +439,43 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     return run;
   });
 
-  /** A sub-session whose task ended and was reported before the test. */
+  /** The work a turn leaves going in the background, or that all of it has ended. */
+  const background = Effect.fn("reportQueue.background")(function* (
+    run: OrchestrationV2Run,
+    going: boolean,
+  ) {
+    const now = yield* DateTime.now;
+    const providerThread = (yield* read(run.threadId)).providerThreads.find(
+      (row) => row.id === run.providerThreadId,
+    )!;
+    yield* write([
+      {
+        ...scope,
+        threadId: run.threadId,
+        occurredAt: now,
+        type: "provider-thread.updated" as const,
+        payload: {
+          ...providerThread,
+          pendingBackgroundTasks: going
+            ? [{ taskId: "tests", kind: "background_task" as const, runId: run.id }]
+            : [],
+          updatedAt: now,
+        },
+      },
+    ]);
+  });
+
+  /** A sub-session (of the parent, or of one of its children) whose task ended and was reported before the test. */
   const child = Effect.fn("reportQueue.child")(function* (
     title: string,
     owner: OrchestrationV2Run,
   ) {
+    const above = owner.threadId;
     const now = yield* DateTime.now;
     const threadId = ThreadId.make(`thread:${name}:${title}`);
     const taskId = NodeId.make(`node:${name}:${title}`);
     yield* orchestrator.dispatch(thread(threadId, title));
+    threadIds.push(threadId);
     const created = (yield* read(threadId)).thread;
     yield* write([
       {
@@ -398,7 +485,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
         payload: {
           ...created,
           lineage: {
-            parentThreadId: parent,
+            parentThreadId: above,
             relationshipToParent: "subagent" as const,
             rootThreadId: parent,
           },
@@ -409,7 +496,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     const run = yield* seedRun(threadId, 1, "completed");
     const task: OrchestrationV2Subagent = {
       id: taskId,
-      threadId: parent,
+      threadId: above,
       runId: owner.id,
       parentNodeId: owner.rootNodeId!,
       origin: "app_owned",
@@ -433,20 +520,20 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       {
         ...scope,
         type: "subagent.updated" as const,
-        threadId: parent,
+        threadId: above,
         occurredAt: now,
         payload: task,
       },
       {
         ...scope,
         type: "context-transfer.created" as const,
-        threadId: parent,
+        threadId: above,
         occurredAt: now,
         payload: {
           id: ContextTransferId.make(next("transfer")),
           type: "subagent_result" as const,
           sourceThreadId: threadId,
-          targetThreadId: parent,
+          targetThreadId: above,
           sourcePoint: { threadId, runId: run.id },
           basePoint: null,
           sourceProviderInstanceId: modelSelection.instanceId,
@@ -474,6 +561,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       | "start_immediately"
       | "queue_after_active"
       | { readonly steer: RunId } = "start_immediately",
+    model?: string,
   ) {
     const key = next(from).replaceAll(":", "-");
     const request =
@@ -488,6 +576,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       commandId: CommandId.make(`command:mcp:test:thread-send:${request}`),
       threadId,
       ...(from === "parent" ? { senderThreadId: parent } : {}),
+      ...(model === undefined ? {} : { modelSelection: { ...modelSelection, model } }),
       messageId,
       text,
       attachments: [],
@@ -511,31 +600,40 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       return yield* Effect.die(new Error(`didn't happen: ${what}`));
     });
 
-  /** The parent's reports waiting in its queue, oldest first. */
-  const waitingReports = read(parent).pipe(
-    Effect.map((projection) =>
-      projection.runs
-        .filter((run) => run.status === "queued")
-        .flatMap((run) => {
-          const message = projection.messages.find((row) => row.id === run.userMessageId);
-          return message?.delegatedCompletion === undefined ? [] : [{ run, message }];
-        }),
-    ),
-  );
+  /** A session's reports waiting in its queue, oldest first. */
+  const reportsWaitingIn = (threadId: ThreadId) =>
+    read(threadId).pipe(
+      Effect.map((projection) =>
+        projection.runs
+          .filter((run) => run.status === "queued")
+          .flatMap((run) => {
+            const message = projection.messages.find((row) => row.id === run.userMessageId);
+            return message?.delegatedCompletion === undefined ? [] : [{ run, message }];
+          }),
+      ),
+    );
+  const waitingReports = reportsWaitingIn(parent);
 
-  /** Writes into a child's running turn, as t3 does for a steer. */
-  const steer = Effect.fn("reportQueue.steer")(function* (
-    into: OrchestrationV2Run,
-    from: Sent,
-    text: string,
-    parked = false,
-  ) {
-    const { threadId } = into;
+  /** t3's worker sends what was written into turns; no turn is started, as no provider runs. */
+  const deliver = Effect.gen(function* () {
+    const startNone = Effect.forEach(threadIds, (threadId) =>
+      outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-turn.start", "provider-turn.restart"],
+        reason: "no provider",
+      }),
+    );
+    yield* startNone;
+    while (yield* worker.runOnce()) yield* startNone;
+  });
+
+  /** A live provider turn for a run that runs. */
+  const open = Effect.fn("reportQueue.open")(function* (run: OrchestrationV2Run) {
+    const { threadId } = run;
     const now = yield* DateTime.now;
     const providerSessionId = ProviderSessionId.make(`provider-session:${threadId}`);
-    const projection = yield* read(threadId);
-    const providerThread = projection.providerThreads.find(
-      (row) => row.id === into.providerThreadId,
+    const providerThread = (yield* read(threadId)).providerThreads.find(
+      (row) => row.id === run.providerThreadId,
     )!;
     yield* sessions.open({
       threadId,
@@ -543,9 +641,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       modelSelection,
       runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: process.cwd() },
     } as unknown as Parameters<typeof sessions.open>[0]);
-    const at = { ...scope, threadId, runId: into.id, occurredAt: now };
-    // Parked: sent before the provider's turn was open, and taken up by it.
-    if (parked) yield* send(threadId, from, text, { steer: into.id });
+    const at = { ...scope, threadId, runId: run.id, occurredAt: now };
     yield* write([
       {
         ...at,
@@ -558,8 +654,8 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
         payload: {
           id: ProviderTurnId.make(next("provider-turn")),
           providerThreadId: providerThread.id,
-          nodeId: into.rootNodeId!,
-          runAttemptId: into.activeAttemptId,
+          nodeId: run.rootNodeId!,
+          runAttemptId: run.activeAttemptId,
           nativeTurnRef: null,
           ordinal: 1,
           status: "running" as const,
@@ -568,6 +664,19 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
         },
       },
     ]);
+  });
+
+  /** Writes into a child's running turn, which takes it. */
+  const steer = Effect.fn("reportQueue.steer")(function* (
+    into: OrchestrationV2Run,
+    from: Sent,
+    text: string,
+    parked = false,
+  ) {
+    const { threadId } = into;
+    // Parked: sent before the provider's turn was open, and taken up by it.
+    if (parked) yield* send(threadId, from, text, { steer: into.id });
+    yield* open(into);
     if (!parked) yield* send(threadId, from, text, { steer: into.id });
     yield* until(
       "the turn has the message",
@@ -577,32 +686,19 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
         ),
       ),
     );
+    yield* deliver;
   });
-  /** Commits a run's row, as read before, with a task: as a steer into a turn that quiet mail started. */
-  const giveTask = Effect.fn("reportQueue.giveTask")(function* (
-    run: OrchestrationV2Run,
-    taskId: string,
-  ) {
-    const now = yield* DateTime.now;
-    yield* sink.commitCommand({
-      commandId: commandId(),
-      threadId: run.threadId,
-      commandType: "message.dispatch",
-      acceptedAt: now,
-      effects: [],
-      updateDelegatedCompletionOnlyRunId: run.id,
-      events: [
-        {
-          ...scope,
-          id: EventId.make(next("event")),
-          type: "run.updated",
-          threadId: run.threadId,
-          runId: run.id,
-          occurredAt: now,
-          payload: { ...run, delegatedTaskId: NodeId.make(taskId) },
-        },
-      ],
+  /** Has `event` happen while t3 dispatches the next command, once it has read what it needs. */
+  const during = <E>(event: Effect.Effect<unknown, E>) =>
+    Effect.sync(() => {
+      meanwhile = Effect.orDie(event);
     });
+  /** Whether what `during` was given has happened. */
+  const happened = Effect.sync(() => meanwhile === undefined);
+  /** t3 starts again: turns that ran are cut off, and the queue goes on. */
+  const restart = Effect.gen(function* () {
+    yield* recovery.recover;
+    yield* orchestrator.resumeQueuedRuns;
   });
   const cancel = (run: OrchestrationV2Run) =>
     orchestrator.dispatch({
@@ -612,9 +708,9 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       runId: run.id,
     });
 
-  /** The parent's turn that t3 starts from the queue once `after` has ended. */
+  /** The turn that t3 starts from the queue once `after` has ended. */
   const nextStarted = Effect.fn("reportQueue.nextStarted")(function* (after: OrchestrationV2Run) {
-    const live = read(parent).pipe(
+    const live = read(after.threadId).pipe(
       Effect.map((projection) =>
         projection.runs.find((run) => run.id !== after.id && run.status === "starting"),
       ),
@@ -624,15 +720,21 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
   });
 
   return {
+    background,
     cancel,
     child,
     commandId,
-    giveTask,
+    deliver,
+    during,
+    happened,
     nextStarted,
+    open,
     orchestrator,
     parent,
     play,
     read,
+    reportsWaitingIn,
+    restart,
     seedRun,
     send,
     steer,

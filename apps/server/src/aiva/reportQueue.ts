@@ -31,6 +31,48 @@ export const isAivaQuietSend = (
   enabled: boolean = enabledNow(),
 ): boolean => enabled && sendKey(id)?.startsWith("aiva-quiet-") === true;
 
+/**
+ * What a task that ended in a turn others' mail started had said before: its runs back to the last one that had
+ * another cause, newest first. `acknowledged` only took note of something and are passed over, as t3 does.
+ */
+export function aivaRunsBeforeQuiet(
+  last: OrchestrationV2Run,
+  taskRuns: ReadonlyArray<OrchestrationV2Run>,
+  acknowledged: ReadonlySet<string>,
+  enabled: boolean = enabledNow(),
+): ReadonlyArray<OrchestrationV2Run> {
+  if (!isAivaQuietSend(last.userMessageId, enabled)) return [];
+  const earlier = taskRuns
+    .filter(
+      (run) =>
+        run.ordinal < last.ordinal &&
+        run.startedAt !== null &&
+        run.status !== "rolled_back" &&
+        !acknowledged.has(run.id),
+    )
+    .toSorted((a, b) => b.ordinal - a.ordinal);
+  const end = earlier.findIndex((run) => !isAivaQuietSend(run.userMessageId, enabled));
+  return end === -1 ? earlier : earlier.slice(0, end + 1);
+}
+
+type RunResult = {
+  readonly text: string;
+  readonly messageId: string | null;
+  readonly turnItemId: string | null;
+};
+
+/** A task's result: its last turn's, then what it said in the turns before (`aivaRunsBeforeQuiet`), if anything. */
+export const aivaResultText = (last: RunResult, before: ReadonlyArray<RunResult>): string =>
+  [
+    last.text,
+    ...before
+      .filter(
+        (result) =>
+          (result.messageId !== null || result.turnItemId !== null) && result.text !== last.text,
+      )
+      .map((result) => `Before that, for the same task:\n${result.text}`),
+  ].join("\n\n");
+
 /** Any wake the sidecar sends: mail, CI, a pull request, a decision… */
 const isAivaWake = (id: MessageId | undefined): boolean =>
   /^aiva-(wake|quiet)-/.test(sendKey(id) ?? "");
@@ -108,8 +150,9 @@ function earlierLine(task: ReportedTask): string {
 }
 
 /**
- * A waiting report's text: each sub-session's newest result, all of it while there's room and else its share, then a
- * line for each earlier one. No result is left out: the ones that didn't fit say where the rest is.
+ * A waiting report's text: each sub-session's newest result, and its newest completed one if that isn't it, all of
+ * it while there's room and else its share; then a line for each earlier one. No result is left out: where one is
+ * cut or has only a line, it says where the rest is.
  */
 export function aivaReportText(
   taskIds: ReadonlyArray<string>,
@@ -125,9 +168,14 @@ export function aivaReportText(
     const thread = task.childThreadId ?? task.remoteChild?.threadId ?? task.id;
     children.set(thread, [task, ...(children.get(thread) ?? [])]);
   }
+  const reports = [...children].map(([thread, results]) => {
+    const completed = results.find((task) => task.status === "completed");
+    const shown = results.filter((task, index) => index === 0 || task === completed);
+    return { thread, shown, earlier: results.filter((task) => !shown.includes(task)) };
+  });
   // Short results leave their room to the long ones.
-  const sizes = [...children.values()]
-    .map(([newest]) => Buffer.byteLength(newest!.result ?? ""))
+  const sizes = reports
+    .flatMap(({ shown }) => shown.map((task) => Buffer.byteLength(task.result ?? "")))
     .toSorted((a, b) => a - b);
   let room = REPORT_BYTES;
   let share = REPORT_BYTES;
@@ -137,20 +185,28 @@ export function aivaReportText(
     room -= size;
     share = REPORT_BYTES;
   }
-  return [...children]
-    .map(([thread, [newest, ...earlier]]) => {
-      const { id, title, status, result } = newest!;
-      const label = `Delegated task ${id}${title === null ? "" : ` (${title})`} in child thread ${thread} [${status}]`;
-      const whole = result ?? "";
-      const shown = fitting(whole, share);
-      const cut =
-        shown === whole ? "" : `\n(Cut. child_read with child ${thread} shows all of it.)`;
-      return [
-        whole === "" ? `${label}.` : `${label}:\n${shown}${cut}`,
-        ...(earlier.length === 0
-          ? []
-          : ["Earlier from the same child:", ...earlier.map(earlierLine)]),
-      ].join("\n");
-    })
-    .join("\n\n");
+  const texts = reports.map(({ thread, shown, earlier }) =>
+    [
+      ...shown.map(({ id, title, status, result }, index) => {
+        const label =
+          index === 0
+            ? `Delegated task ${id}${title === null ? "" : ` (${title})`} in child thread ${thread} [${status}]`
+            : `Its newest completed result, ${id}`;
+        const whole = result ?? "";
+        const fits = fitting(whole, share);
+        const cut =
+          fits === whole ? "" : `\n(Cut. child_read with child ${thread} shows all of it.)`;
+        return whole === "" ? `${label}.` : `${label}:\n${fits}${cut}`;
+      }),
+      ...(earlier.length === 0
+        ? []
+        : ["Earlier from the same child:", ...earlier.map(earlierLine)]),
+    ].join("\n"),
+  );
+  return [
+    ...texts,
+    ...(reports.some(({ earlier }) => earlier.length > 0)
+      ? ["(child_read with a child's thread shows the full text of its earlier results.)"]
+      : []),
+  ].join("\n\n");
 }
