@@ -3881,6 +3881,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  // aiva P51: a person's Stop holds what they had queued until something of their own is sent or
+  // starts after it. A report's turn starting since doesn't count.
+  const aivaStoppedByPerson = Effect.fn("Orchestrator.aivaStoppedByPerson")(function* (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const { turnItems: stops } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+      turnItemTypes: ["run_interrupt_request"],
+    });
+    if (!stoppedSinceLastStart([], stops)) return false;
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageIds: runs.map((run) => run.userMessageId),
+    });
+    const persons = new Set(
+      messages
+        .filter((message) => message.createdBy === "user" && message.scheduledTaskId === undefined)
+        .map((message) => message.id),
+    );
+    return stoppedSinceLastStart(
+      runs
+        .filter((run) => persons.has(run.userMessageId))
+        .map((run) => ({ startedAt: run.startedAt ?? run.requestedAt })),
+      stops,
+    );
+  });
+
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
   // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
@@ -3918,8 +3944,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       aivaReleasesQueueHolds() &&
       projection.runs.find((run) => run.id === completedRunId)?.restartContinuationOfRunId !==
         undefined;
+    // aiva P51: and any turn that went well ends a hold nobody chose, not one a person's Stop left.
+    const releasesPersons =
+      pastRestart ||
+      (aivaReleasesQueueHolds() &&
+        held.some((run) => !unattended.has(run.userMessageId)) &&
+        !(yield* aivaStoppedByPerson(threadId, projection.runs)));
     const now = yield* DateTime.now;
-    const released = held.filter((run) => pastRestart || unattended.has(run.userMessageId));
+    const released = held.filter((run) => releasesPersons || unattended.has(run.userMessageId));
     if (released.length === 0) return;
     yield* writeSystemEvents(
       released.map((run) => ({
@@ -11624,10 +11656,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /** aiva P51: whether quiet mail started this turn (or the turn it continues) and it's no task's yet. */
   const aivaQuietTurn = Effect.fnUntraced(function* (threadId: ThreadId, runId: RunId) {
     for (let id: RunId | undefined = runId; id !== undefined;) {
-      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
-        runIds: [id],
-      });
-      const run: OrchestrationV2Run | undefined = runs[0];
+      const records: { readonly runs: ReadonlyArray<OrchestrationV2Run> } =
+        yield* projectionStore.getThreadRecords(threadId, ["runs"], { runIds: [id] });
+      const run = records.runs[0];
       if (run === undefined || run.delegatedTaskId !== undefined) return false;
       if (isAivaQuietSend(run.userMessageId)) return true;
       id = run.restartContinuationOfRunId;

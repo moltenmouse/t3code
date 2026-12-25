@@ -439,6 +439,38 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     return run;
   });
 
+  /** What t3 writes of a person's Stop. */
+  const stopped = Effect.fn("reportQueue.stopped")(function* (run: OrchestrationV2Run) {
+    const now = yield* DateTime.now;
+    yield* write([
+      {
+        ...scope,
+        threadId: run.threadId,
+        runId: run.id,
+        occurredAt: now,
+        type: "turn-item.updated" as const,
+        payload: {
+          id: TurnItemId.make(next("item")),
+          threadId: run.threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: run.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: run.ordinal * 100 + 70,
+          status: "completed" as const,
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "run_interrupt_request" as const,
+          message: "Stop",
+        },
+      },
+    ]);
+  });
+
   /** The work a turn leaves going in the background, or that all of it has ended. */
   const background = Effect.fn("reportQueue.background")(function* (
     run: OrchestrationV2Run,
@@ -738,6 +770,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     seedRun,
     send,
     steer,
+    stopped,
     until,
     waitingReports,
     write,

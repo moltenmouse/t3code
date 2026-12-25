@@ -426,6 +426,42 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect(
+      "takes a held message of a person's once a report's turn went well, unless they pressed Stop since",
+      () =>
+        Effect.gen(function* () {
+          for (const stop of ["never", "before", "since"] as const) {
+            const world = yield* working(`stop-${stop}`, ["ann", "bob"]);
+            const [ann, bob] = world.children;
+            const slow = yield* world.send(bob!.threadId, "parent", "Take your time.");
+            yield* world.play(slow, "running");
+            yield* world.play(world.turn, "completed", "Asked Bob.");
+            const turn = yield* world.seedRun(world.parent, 3, "running");
+            yield* turnOf(world, ann!.threadId, "parent", "Ann is done.");
+            yield* reported(world, "Ann is done.");
+            if (stop === "before") yield* world.stopped(turn);
+            const person = yield* world.send(
+              world.parent,
+              "person",
+              "Hello.",
+              "queue_after_active",
+            );
+            if (stop === "since") yield* world.stopped(turn);
+            yield* world.play(turn, "failed", undefined, "provider");
+            yield* world.until(
+              "t3 holds the queue",
+              world.waitingReports.pipe(Effect.map((all) => all[0]?.run.queueHeld === true)),
+            );
+            yield* world.play(slow, "completed", "Bob is done.");
+            const bobs = yield* world.nextStarted(turn);
+            yield* world.play(bobs, "running");
+            yield* world.play(bobs, "completed", "Read.");
+            const next = yield* world.nextStarted(bobs);
+            assert.equal(next.id === person.id, stop !== "since", `Stop ${stop}`);
+          }
+        }),
+    );
+
     it.effect("gets a child's result only once the child has heard all it waits for", () =>
       Effect.gen(function* () {
         const world = yield* working("nested", ["cat"]);
