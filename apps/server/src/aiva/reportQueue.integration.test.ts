@@ -7,7 +7,9 @@ import * as NodePath from "node:path";
 
 import { afterAll, assert, beforeAll, it } from "@effect/vitest";
 import { RunId } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 
 import { queuedRunsInDeliveryOrder } from "../orchestration-v2/QueuedRunOrder.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -286,6 +288,52 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
         }
         assert.deepEqual(started.slice(0, 2), [two.id, one.id]);
         assert.sameMembers(started.slice(2), [report, ci.id]);
+      }),
+    );
+
+    it.effect("has a person's messages in the order they sent them, however fast", () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld("fast");
+        const run = yield* world.send(world.parent, "person", "One.");
+        const write = (text: string) => world.send(world.parent, "person", text, { steer: run.id });
+        yield* world.play(run, "running");
+        // Two wait for the provider's turn. It opens while t3 is busy with the thread, the next one in line.
+        yield* write("Two.");
+        const three = yield* write("Three.");
+        const gate = yield* Deferred.make<void>();
+        yield* world.during(Deferred.await(gate));
+        const busy = yield* Effect.forkChild(
+          world.orchestrator.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: world.commandId(),
+            threadId: world.parent,
+            queuedRunId: three.id,
+            targetRunId: run.id,
+          }),
+        );
+        yield* world.until("t3 is busy with the thread", world.happened);
+        const fourth = yield* Effect.forkChild(write("Four."));
+        let looks = 0;
+        yield* world.until(
+          "the fourth is in line",
+          Effect.sync(() => (looks += 1) > 8),
+        );
+        yield* world.open(run);
+        yield* Deferred.succeed(gate, undefined);
+        yield* Effect.all([Fiber.join(busy), Fiber.join(fourth)]);
+        const written = world.read(world.parent).pipe(
+          Effect.map(({ turnItems }) =>
+            turnItems
+              .filter((item) => item.type === "user_message" && item.runId === run.id)
+              .toSorted((a, b) => a.ordinal - b.ordinal)
+              .map((item) => (item.type === "user_message" ? item.text : "")),
+          ),
+        );
+        yield* world.until(
+          "they are all in the turn",
+          written.pipe(Effect.map((all) => all.length === 4)),
+        );
+        assert.deepEqual(yield* written, ["One.", "Two.", "Three.", "Four."]);
       }),
     );
 
