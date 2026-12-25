@@ -487,7 +487,14 @@ const layerBase: Layer.Layer<
             ? event
             : {
                 ...event,
-                payload: { ...current, delegatedCompletion: event.payload.delegatedCompletion },
+                payload: {
+                  ...current,
+                  delegatedCompletion: event.payload.delegatedCompletion,
+                  // aiva P51: and the task a running turn was given.
+                  ...(event.payload.delegatedTaskId === undefined
+                    ? {}
+                    : { delegatedTaskId: event.payload.delegatedTaskId }),
+                },
               };
         }),
       );

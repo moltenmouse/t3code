@@ -5,6 +5,7 @@ import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
 
 import * as AivaReadIndexes from "../aiva/readIndexes.ts";
+import { aivaReportsJoin } from "../aiva/reportQueue.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -424,6 +425,10 @@ export interface ProjectionRecordFilter {
   readonly latestProviderTurnUsageOnly?: true;
   readonly runtimeRequestStatuses?: ReadonlyArray<OrchestrationV2RuntimeRequest["status"]>;
   readonly contextTransferStatuses?: ReadonlyArray<OrchestrationV2ContextTransfer["status"]>;
+  /** aiva P51: only delegated results this thread sent `threadId`: that run's, or else any one of them. */
+  readonly delegatedResultSent?: { readonly threadId: ThreadId; readonly runId?: RunId };
+  /** aiva P51: with `subagentChildThreadIds`: only the ones that have no result yet, and these. */
+  readonly subagentsWithoutResultOr?: ReadonlyArray<NodeId>;
   readonly subagentIds?: ReadonlyArray<NodeId>;
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
@@ -619,6 +624,8 @@ export interface ProjectionStoreV2Shape {
   >;
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
+    /** aiva P51: only a task that has no result yet, not one whose report waits. */
+    options?: { readonly unfinishedOnly: true },
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getNextTurnItemOrdinal: (
     threadId: ThreadId,
@@ -1031,6 +1038,12 @@ function preserveRunRecordedFields(
     ...next,
     ...(next.delegatedCompletion === undefined && current.delegatedCompletion !== undefined
       ? { delegatedCompletion: current.delegatedCompletion }
+      : {}),
+    // aiva P51: a turn can become a task while it runs; its provider run writes it without.
+    ...(aivaReportsJoin() &&
+    next.delegatedTaskId === undefined &&
+    current.delegatedTaskId !== undefined
+      ? { delegatedTaskId: current.delegatedTaskId }
       : {}),
     ...(next.restartCancelledBackgroundWork === undefined &&
     current.restartCancelledBackgroundWork !== undefined
@@ -2750,7 +2763,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 payload_json = ${keepRecordedRunOutput(
                   keepRecordedRunField(
                     keepRecordedRunField(
-                      keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
+                      keepRecordedRunField(
+                        // aiva P51: see preserveRunRecordedFields.
+                        aivaReportsJoin()
+                          ? keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedTaskId")
+                          : sql`excluded.payload_json`,
+                        "$.delegatedCompletion",
+                      ),
                       "$.restartCancelledBackgroundWork",
                     ),
                     "$.explicitQueue",
@@ -4512,6 +4531,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             WHERE ${threadColumn(filter?.subagentIds ?? filter?.subagentChildThreadIds)} = ${threadId}
               ${filter?.subagentIds === undefined ? sql`` : sql`AND subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentIds)}))`}
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
+              ${
+                filter?.subagentsWithoutResultOr === undefined
+                  ? sql``
+                  : // Spells aiva_subagents_unfinished_idx's predicate: finished tasks stay unread.
+                    sql`AND subagent.rowid IN (
+                      SELECT rowid FROM orchestration_v2_projection_subagents
+                      WHERE child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds ?? [])}))
+                        AND json_valid(payload_json) AND json_extract(payload_json, '$.result') IS NULL
+                      UNION ALL
+                      SELECT rowid FROM orchestration_v2_projection_subagents
+                      WHERE subagent_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentsWithoutResultOr)}))
+                    )`
+              }
               ${filter?.subagentRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentRunIds)}))`}
               ${
                 filter?.omitSettledSubagents === true
@@ -4824,11 +4856,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json
             FROM orchestration_v2_projection_context_transfers
             WHERE ${
-              filter?.contextTransferStatuses === undefined
-                ? sql`(source_thread_id = ${threadId} OR target_thread_id = ${threadId})`
-                : // Each side seeks its (thread, status) index. One OR over both sides checks the
-                  // status on every row the thread ever sent or received.
-                  sql`rowid IN (
+              filter?.delegatedResultSent !== undefined
+                ? sql`rowid IN (
+                    SELECT rowid FROM orchestration_v2_projection_context_transfers
+                    WHERE source_thread_id = ${threadId}
+                      AND target_thread_id = ${filter.delegatedResultSent.threadId}
+                      AND type = 'subagent_result'
+                      ${
+                        filter.delegatedResultSent.runId === undefined
+                          ? sql`LIMIT 1`
+                          : sql`AND COALESCE(json_extract(payload_json, '$.sourcePoint.runId'), ${filter.delegatedResultSent.runId}) = ${filter.delegatedResultSent.runId}`
+                      }
+                  )`
+                : filter?.contextTransferStatuses === undefined
+                  ? sql`(source_thread_id = ${threadId} OR target_thread_id = ${threadId})`
+                  : // Each side seeks its (thread, status) index. One OR over both sides checks the
+                    // status on every row the thread ever sent or received.
+                    sql`rowid IN (
                     SELECT rowid FROM orchestration_v2_projection_context_transfers
                     WHERE source_thread_id = ${threadId}
                       AND status IN (SELECT value FROM json_each(${encodeIdList(filter.contextTransferStatuses)}))
@@ -7028,15 +7072,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
     const hasPendingDelegatedCompletion: ProjectionStoreV2Shape["hasPendingDelegatedCompletion"] =
-      Effect.fn("ProjectionStore.hasPendingDelegatedCompletion")((childThreadId) =>
-        sql`SELECT 1 FROM orchestration_v2_projection_subagents AS task
+      Effect.fn("ProjectionStore.hasPendingDelegatedCompletion")((childThreadId, options) =>
+        (options?.unfinishedOnly === true
+          ? // Spells aiva_subagents_unfinished_idx's predicate, so a child's old tasks stay unread.
+            sql`SELECT 1 FROM orchestration_v2_projection_subagents
+        WHERE child_thread_id = ${childThreadId} AND json_valid(payload_json)
+          AND json_extract(payload_json, '$.result') IS NULL AND origin = 'app_owned'
+        LIMIT 1`
+          : sql`SELECT 1 FROM orchestration_v2_projection_subagents AS task
         LEFT JOIN orchestration_v2_projection_runs AS owner ON owner.run_id = task.run_id
         WHERE task.child_thread_id = ${childThreadId} AND task.origin = 'app_owned'
           AND (json_extract(task.payload_json, '$.result') IS NULL
             OR (task.completion_delivery_state = 'claimed'
               AND json_extract(owner.payload_json, '$.delegatedCompletion.disposition') = 'open'
               AND json_type(owner.payload_json, '$.delegatedCompletion.delivery') = 'object'))
-        LIMIT 1`.pipe(
+        LIMIT 1`
+        ).pipe(
           Effect.map((rows) => rows.length > 0),
           Effect.mapError(controlReadError(childThreadId)),
         ),
