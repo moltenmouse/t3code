@@ -294,6 +294,7 @@ describe("aivaClaudeQueryOptions", () => {
     expect(options.env).toEqual({
       PATH: "/bin",
       TMPDIR: "/home/u/ac/.scratch/t1",
+      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
       CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0",
     });
   });

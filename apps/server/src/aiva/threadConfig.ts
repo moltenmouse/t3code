@@ -185,7 +185,8 @@ export function aivaClaudeQueryOptions<O extends ClaudeQueryOptionsFields>(
   };
   // P15: the account's current token, not the settings' copy.
   const env = aivaOAuthTokenEnv(baseEnv);
-  const tokenEnvChanged = env !== baseEnv;
+  // P52: Claude says when it's idle, which ends a turn whose end t3 missed.
+  env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = "1";
   if (!native) {
     env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "0";
     for (const key of CLAUDE_AGENT_TEAM_ENV) delete env[key];
@@ -218,7 +219,7 @@ export function aivaClaudeQueryOptions<O extends ClaudeQueryOptionsFields>(
             servers.map((server) => `mcp__${server.name}__*`),
           ),
         }),
-    ...(native && Object.keys(threadEnv).length === 0 && !tokenEnvChanged ? {} : { env }),
+    env,
     ...aivaOAuthTokenOption(env),
   };
 }

@@ -14,6 +14,7 @@ import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.t
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as MissedTurnEnd from "../aiva/missedTurnEnd.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as AgentSessionScanner from "../project/AgentSessionScanner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -369,6 +370,18 @@ const layerProviderContinuationWorkerProvided = ProviderContinuationService.laye
     ),
   ),
 );
+const layerMissedTurnEndProvided = MissedTurnEnd.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      // Reuse the adapters' layer reference so memoization shares one queue.
+      MissedTurnEnd.layerEndedTurns,
+      layerRunExecutionServiceProvided,
+      layerEventSink,
+      ProjectionStore.layer,
+      IdAllocator.layer,
+    ),
+  ),
+);
 const layerThreadTitleRegenerationProvided = ThreadTitleRegenerationService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -464,6 +477,7 @@ export const layerProduction = Layer.mergeAll(
     ),
   ),
   layerProviderContinuationWorkerProvided,
+  layerMissedTurnEndProvided,
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,
   // Terminal launch restores through it, so turn start still runs setup.

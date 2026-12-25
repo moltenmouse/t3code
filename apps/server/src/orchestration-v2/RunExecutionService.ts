@@ -706,6 +706,19 @@ export interface RunExecutionServiceV2Shape {
    * Pass the returned effect to `startRootRun`, which awaits it before prompting the provider.
    */
   readonly forkBaseline: (input: RunBaselineInput) => Effect.Effect<Effect.Effect<void>>;
+  /** Aiva P52: ends a run whose own end was missed; `false` once the run has ended or moved on. */
+  readonly writeMissedEnd: (input: {
+    readonly run: OrchestrationV2Run;
+    readonly rootNode: OrchestrationV2ExecutionNode;
+    readonly attempt: OrchestrationV2RunAttempt;
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly checkpointScope: OrchestrationV2CheckpointScope;
+    readonly abandonedProviderTurn?: OrchestrationV2ProviderTurn;
+    readonly terminal: ProviderTerminalEvent;
+  }) => Effect.Effect<
+    boolean,
+    EventSink.EventSinkV2Error | ProjectionStoreV2Error | IdAllocator.IdAllocatorV2Error
+  >;
 }
 
 export class RunExecutionServiceV2 extends Context.Service<
@@ -1124,6 +1137,16 @@ export const layer: Layer.Layer<
     });
 
     return RunExecutionServiceV2.of({
+      writeMissedEnd: (input) =>
+        writeFinalRunEvents({
+          ...input,
+          writeIfRunCurrent: {
+            activeAttemptId: input.attempt.id,
+            expectedStatus: input.run.status,
+          },
+          failureItemPersisted: false,
+          refreshAfterTurn: Effect.void,
+        }),
       forkBaseline: (input) =>
         captureRunBaseline(input).pipe(
           Effect.forkChild({ startImmediately: true }),
