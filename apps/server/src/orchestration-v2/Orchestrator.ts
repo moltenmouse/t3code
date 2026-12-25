@@ -7136,6 +7136,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       interactionMode: "default" as const,
     };
 
+  // aiva P53: a person's message doesn't go into a turn before theirs that are parked for it: it's
+  // parked too, and `deliverDeferredSteers`, which waits for this lock, delivers them in order.
+  const aivaBehindParked = Effect.fnUntraced(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    targetRunId: RunId,
+  ) {
+    if (!aivaReportsJoin() || command.createdBy !== "user") return false;
+    const parked = runs.filter(
+      (run) => run.status === "queued" && run.steerWhenReadyRunId === targetRunId,
+    );
+    if (parked.length === 0) return false;
+    const messages = yield* projectionStore
+      .getMessagesById(
+        command.threadId,
+        parked.map((run) => run.userMessageId),
+      )
+      .pipe(mapDispatchError(command));
+    return [...messages.values()].some((message) => message.createdBy === "user");
+  });
+
   // A parked steer is delivered later by the server, without the caller's limit, into a turn
   // whose modes are not recorded yet. Only a caller allowed any turn may park or rewrite one.
   const limitForbidsParkedSteer = Effect.gen(function* () {
@@ -9155,9 +9176,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (target?.status === "preparing" ||
           target?.status === "starting" ||
           (target?.status === "running" &&
-            !projection.providerTurns.some(
+            (!projection.providerTurns.some(
               (turn) => turn.runAttemptId === target.activeAttemptId && turn.status === "running",
-            ))) &&
+            ) ||
+              (yield* aivaBehindParked(command, projection.runs, target.id))))) &&
         !(yield* stopReachedRun(command, command.threadId, target.id))
       ) {
         // Such a caller's message waits for its own turn instead.
