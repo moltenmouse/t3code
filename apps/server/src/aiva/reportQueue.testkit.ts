@@ -84,6 +84,12 @@ const layerCheckpointStoreTest = CheckpointStore.layer.pipe(
   Layer.provide(layerVcsDriverRegistryTest),
 );
 
+/** An account with another provider than the sessions here use. */
+export const otherAccount = {
+  instanceId: ProviderInstanceId.make("cursor"),
+  model: "auto",
+} satisfies ModelSelection;
+
 const driver = ProviderDriverKind.make("codex");
 const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
@@ -128,6 +134,20 @@ const providerInstance = {
   textGeneration: {} as ProviderInstance["textGeneration"],
 } satisfies ProviderInstance;
 
+const otherDriver = ProviderDriverKind.make("cursor");
+const otherInstance = {
+  ...providerInstance,
+  instanceId: otherAccount.instanceId,
+  driverKind: otherDriver,
+  continuationIdentity: { driverKind: otherDriver, continuationKey: "cursor:test" },
+  orchestrationAdapter: {
+    ...orchestrationAdapter,
+    instanceId: otherAccount.instanceId,
+    driver: otherDriver,
+  } as typeof orchestrationAdapter,
+} satisfies ProviderInstance;
+const instances = [providerInstance, otherInstance];
+
 /** Something that happens while t3 dispatches: as it next looks at the provider. */
 let meanwhile: Effect.Effect<unknown> | undefined;
 const look = Effect.suspend(() => {
@@ -140,8 +160,11 @@ const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
-      Effect.as(look, instanceId === providerInstance.instanceId ? providerInstance : undefined),
-    listInstances: Effect.succeed([providerInstance]),
+      Effect.as(
+        look,
+        instances.find((instance) => instance.instanceId === instanceId),
+      ),
+    listInstances: Effect.succeed(instances),
     listUnavailable: Effect.succeed([]),
     streamChanges: Stream.empty,
     subscribeChanges: Effect.never,
@@ -253,7 +276,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     run: OrchestrationV2Run,
     status: OrchestrationV2Run["status"],
     text?: string,
-    failure?: "provider",
+    failure?: "provider" | "limit",
   ) {
     const now = yield* DateTime.now;
     const current = (yield* read(run.threadId)).runs.find((row) => row.id === run.id) ?? run;
@@ -343,10 +366,14 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
                 updatedAt: now,
                 type: "error" as const,
                 failure: {
-                  class: "provider_error" as const,
-                  message: "The connection was lost.",
+                  class:
+                    failure === "limit" ? ("usage_limit" as const) : ("provider_error" as const),
+                  message: failure === "limit" ? "Out of usage." : "The connection was lost.",
                   code: null,
                   retryable: null,
+                  ...(failure === "limit"
+                    ? { resetAt: DateTime.formatIso(DateTime.add(now, { hours: 5 })) }
+                    : {}),
                 },
               },
             },
@@ -369,6 +396,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     threadId: ThreadId,
     ordinal: number,
     status: "running" | "completed",
+    selection: ModelSelection = modelSelection,
   ) {
     const now = yield* DateTime.now;
     const runId = RunId.make(next("run"));
@@ -379,8 +407,8 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       id: runId,
       threadId,
       ordinal,
-      providerInstanceId: modelSelection.instanceId,
-      modelSelection,
+      providerInstanceId: selection.instanceId,
+      modelSelection: selection,
       providerThreadId,
       userMessageId: MessageId.make(next("prompt")),
       rootNodeId,
@@ -593,7 +621,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       | "start_immediately"
       | "queue_after_active"
       | { readonly steer: RunId } = "start_immediately",
-    model?: string,
+    model?: string | ModelSelection,
   ) {
     const key = next(from).replaceAll(":", "-");
     const request =
@@ -608,7 +636,11 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       commandId: CommandId.make(`command:mcp:test:thread-send:${request}`),
       threadId,
       ...(from === "parent" ? { senderThreadId: parent } : {}),
-      ...(model === undefined ? {} : { modelSelection: { ...modelSelection, model } }),
+      ...(model === undefined
+        ? {}
+        : {
+            modelSelection: typeof model === "string" ? { ...modelSelection, model } : model,
+          }),
       messageId,
       text,
       attachments: [],
@@ -720,6 +752,25 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     );
     yield* deliver;
   });
+  /** The provider holds a message written into a running turn, and hasn't said it read it. */
+  const unread = Effect.fn("reportQueue.unread")(function* (
+    into: OrchestrationV2Run,
+    text: string,
+  ) {
+    const item = (yield* read(into.threadId)).turnItems.find(
+      (row) => row.type === "user_message" && row.runId === into.id && row.text === text,
+    )!;
+    yield* write([
+      {
+        ...scope,
+        threadId: into.threadId,
+        runId: into.id,
+        occurredAt: yield* DateTime.now,
+        type: "turn-item.updated" as const,
+        payload: { ...item, status: "pending" as const, completedAt: null },
+      },
+    ]);
+  });
   /** Has `event` happen while t3 dispatches the next command, once it has read what it needs. */
   const during = <E>(event: Effect.Effect<unknown, E>) =>
     Effect.sync(() => {
@@ -732,6 +783,41 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     yield* recovery.recover;
     yield* orchestrator.resumeQueuedRuns;
   });
+  /** The provider declines a message written into a turn, and the worker sends it again (EffectWorker). */
+  const resend = Effect.fn("reportQueue.resend")(function* (
+    into: OrchestrationV2Run,
+    text: string,
+  ) {
+    const { threadId } = into;
+    const message = (yield* read(threadId)).messages.find(
+      (row) => row.text === text && row.runId === into.id,
+    )!;
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: commandId(),
+      threadId,
+      messageId: message.id,
+      steerFollowUpOfRunId: into.id,
+      text,
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: message.createdBy,
+      creationSource: message.creationSource,
+      ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
+    });
+    yield* drop(threadId, "provider-turn.steer");
+  });
+  /** The worker gives up on what it still had to do of these kinds. */
+  const drop = (
+    threadId: ThreadId,
+    ...effectTypes: Parameters<typeof outbox.cancelUnsettled>[0]["effectTypes"]
+  ) =>
+    outbox
+      .cancelUnsettled({ threadId, effectTypes, reason: "dropped" })
+      .pipe(Effect.flatMap(outbox.signalCancellations));
+  /** What t3 does once it has saved the checkpoint of a turn that ended, beside its reaction to the end. */
+  const captured = (run: OrchestrationV2Run) =>
+    orchestrator.recoverDelegatedTask(run.threadId, { completedRunId: run.id });
   const cancel = (run: OrchestrationV2Run) =>
     orchestrator.dispatch({
       type: "queued-run.cancel",
@@ -754,9 +840,11 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
   return {
     background,
     cancel,
+    captured,
     child,
     commandId,
     deliver,
+    drop,
     during,
     happened,
     nextStarted,
@@ -766,11 +854,13 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     play,
     read,
     reportsWaitingIn,
+    resend,
     restart,
     seedRun,
     send,
     steer,
     stopped,
+    unread,
     until,
     waitingReports,
     write,

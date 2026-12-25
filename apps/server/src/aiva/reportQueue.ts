@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { delegatedTaskResultRun } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { loadAivaSettings } from "./settings.ts";
 
 const enabledNow = () => loadAivaSettings() !== null;
@@ -31,28 +32,71 @@ export const isAivaQuietSend = (
   enabled: boolean = enabledNow(),
 ): boolean => enabled && sendKey(id)?.startsWith("aiva-quiet-") === true;
 
+/** Whether others' mail started this turn, or the one it continues after a restart. */
+export function aivaQuietRun(
+  run: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  enabled: boolean = enabledNow(),
+): boolean {
+  const seen = new Set<string>();
+  for (let at: OrchestrationV2Run | undefined = run; at !== undefined && !seen.has(at.id);) {
+    if (isAivaQuietSend(at.userMessageId, enabled)) return true;
+    seen.add(at.id);
+    const source: string | undefined = at.restartContinuationOfRunId;
+    at = runs.find((candidate) => candidate.id === source);
+  }
+  return false;
+}
+
 /**
- * What a task that ended in a turn others' mail started had said before: its runs back to the last one that had
- * another cause, newest first. `acknowledged` only took note of something and are passed over, as t3 does.
+ * The run a task ends as. Others' mail doesn't decide it, only what the task itself was for: its own turns, or the
+ * mail's turn that was given it, if that took the message (`answered`) rather than have it sent again.
  */
-export function aivaRunsBeforeQuiet(
-  last: OrchestrationV2Run,
-  taskRuns: ReadonlyArray<OrchestrationV2Run>,
+export function aivaDecidingRun(
+  latest: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  answered: ReadonlySet<string>,
+  enabled: boolean = enabledNow(),
+): OrchestrationV2Run {
+  if (!enabled) return latest;
+  const isQuiet = (run: OrchestrationV2Run) => aivaQuietRun(run, runs, enabled);
+  const own = runs.filter((run) => !isQuiet(run));
+  const deciding = runs.filter(
+    (run) =>
+      !isQuiet(run) ||
+      (answered.has(run.id) &&
+        !own.some((other) => other.startedAt !== null && other.ordinal < run.ordinal)),
+  );
+  if (deciding.some((run) => run.id === latest.id)) return latest;
+  return delegatedTaskResultRun(deciding) ?? latest;
+}
+
+/**
+ * The runs a task's result quotes, newest first: the one it ends as, what was said since in turns that others' mail
+ * started, as the task's own work can end in one, and any such turn that answered somebody (`answered`).
+ * `acknowledged` only took note of something and are passed over, as t3 does.
+ */
+export function aivaRunsHeard(
+  deciding: OrchestrationV2Run,
+  runs: ReadonlyArray<OrchestrationV2Run>,
   acknowledged: ReadonlySet<string>,
+  answered: ReadonlySet<string>,
   enabled: boolean = enabledNow(),
 ): ReadonlyArray<OrchestrationV2Run> {
-  if (!isAivaQuietSend(last.userMessageId, enabled)) return [];
-  const earlier = taskRuns
-    .filter(
+  if (!enabled) return [deciding];
+  return [
+    deciding,
+    ...runs.filter(
       (run) =>
-        run.ordinal < last.ordinal &&
+        run.id !== deciding.id &&
         run.startedAt !== null &&
-        run.status !== "rolled_back" &&
-        !acknowledged.has(run.id),
-    )
-    .toSorted((a, b) => b.ordinal - a.ordinal);
-  const end = earlier.findIndex((run) => !isAivaQuietSend(run.userMessageId, enabled));
-  return end === -1 ? earlier : earlier.slice(0, end + 1);
+        !acknowledged.has(run.id) &&
+        (answered.has(run.id) ||
+          (run.ordinal > deciding.ordinal &&
+            run.status === "completed" &&
+            aivaQuietRun(run, runs, enabled))),
+    ),
+  ].toSorted((a, b) => b.ordinal - a.ordinal);
 }
 
 type RunResult = {
@@ -61,17 +105,16 @@ type RunResult = {
   readonly turnItemId: string | null;
 };
 
-/** A task's result: its last turn's, then what it said in the turns before (`aivaRunsBeforeQuiet`), if anything. */
-export const aivaResultText = (last: RunResult, before: ReadonlyArray<RunResult>): string =>
-  [
-    last.text,
-    ...before
-      .filter(
-        (result) =>
-          (result.messageId !== null || result.turnItemId !== null) && result.text !== last.text,
-      )
-      .map((result) => `Before that, for the same task:\n${result.text}`),
-  ].join("\n\n");
+/** A task's result: what its turns said (`aivaRunsHeard`), newest first, or `result` when none said anything. */
+export function aivaResultText(result: RunResult, heard: ReadonlyArray<RunResult>): string {
+  const texts = new Set(
+    heard
+      .filter(({ messageId, turnItemId }) => messageId !== null || turnItemId !== null)
+      .map(({ text }) => text),
+  );
+  const [newest = result.text, ...before] = texts;
+  return [newest, ...before.map((text) => `Before that, for the same task:\n${text}`)].join("\n\n");
+}
 
 /** Any wake the sidecar sends: mail, CI, a pull request, a decision… */
 const isAivaWake = (id: MessageId | undefined): boolean =>

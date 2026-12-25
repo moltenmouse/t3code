@@ -7,11 +7,13 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { delegatedTaskResultRun } from "../orchestration-v2/RestartBackgroundNote.ts";
 import {
+  aivaDecidingRun,
   aivaPersonFirst,
   aivaReportText,
   aivaResultText,
-  aivaRunsBeforeQuiet,
+  aivaRunsHeard,
   aivaWithdrawnWake,
   isAivaQuietSend,
 } from "./reportQueue.ts";
@@ -72,31 +74,54 @@ describe("the queue", () => {
   });
 });
 
-describe("a task that ended in a turn for others' mail", () => {
-  const run = (ordinal: number, message: string, status = "completed") =>
+describe("a task with turns for others' mail", () => {
+  const run = (ordinal: number, message: string, status = "completed", started = true) =>
     ({
       id: `r${ordinal}`,
       ordinal,
       status,
-      startedAt: DateTime.makeUnsafe(ordinal),
+      startedAt: started ? DateTime.makeUnsafe(ordinal) : null,
       userMessageId: `message:mcp:test:thread-send:${message}`,
     }) as unknown as OrchestrationV2Run;
-  const ids = (runs: ReadonlyArray<OrchestrationV2Run>) => runs.map((row) => String(row.id));
 
-  it("still has what it said before, back to its last turn with another cause", () => {
+  it("ends as its own turn did, or as the mail's that answered it", () => {
+    const ends = (runs: ReadonlyArray<OrchestrationV2Run>, answered: ReadonlyArray<string> = []) =>
+      String(aivaDecidingRun(delegatedTaskResultRun(runs)!, runs, new Set(answered), true).id);
+    const asked = run(1, "task");
+    const failed = run(2, "aiva-quiet-a", "failed");
+    assert.equal(ends([asked, failed]), "r1");
+    // Written into it, but the task was there before.
+    assert.equal(ends([asked, failed], ["r2"]), "r1");
+    // The mail's turn was given the task: it took the message, or t3 sent that again as the next.
+    const held = { ...run(3, "task", "queued", false), queueHeld: true };
+    assert.equal(ends([failed], ["r2"]), "r2");
+    assert.equal(ends([failed, held]), "r3");
+    assert.equal(ends([failed, run(3, "task", "cancelled", false)]), "r3");
+    assert.equal(ends([failed, run(3, "task", "cancelled", false)], ["r2"]), "r2");
+    // Nothing else is left of it.
+    assert.equal(ends([failed]), "r2");
+    assert.equal(
+      String(aivaDecidingRun(failed, [asked, failed], new Set<string>(), false).id),
+      "r2",
+    );
+  });
+
+  it("is told in its own turn's words, those since, and every answer", () => {
     const runs = [
-      run(1, "task"),
-      run(2, "aiva-wake-ci"),
-      run(3, "monitor"),
-      run(4, "aiva-quiet-a", "failed"),
-      run(5, "aiva-quiet-b"),
+      run(1, "aiva-quiet-a"),
+      run(2, "aiva-quiet-b"),
+      run(3, "task"),
+      run(4, "aiva-quiet-c", "failed"),
+      run(5, "monitor"),
+      run(6, "aiva-quiet-d"),
     ];
-    const before = (last: OrchestrationV2Run, enabled = true) =>
-      ids(aivaRunsBeforeQuiet(last, runs, new Set(["r3"]), enabled));
-    assert.deepEqual(before(runs[4]!), ["r4", "r2"]);
-    assert.deepEqual(before(runs[3]!), ["r2"]);
-    assert.deepEqual(before(runs[1]!), []);
-    assert.deepEqual(before(runs[4]!, false), []);
+    const heard = (answered: ReadonlyArray<string>, enabled = true) =>
+      aivaRunsHeard(runs[2]!, runs, new Set(["r5"]), new Set(answered), enabled).map((row) =>
+        String(row.id),
+      );
+    assert.deepEqual(heard([]), ["r6", "r3"]);
+    assert.deepEqual(heard(["r1", "r4"]), ["r6", "r4", "r3", "r1"]);
+    assert.deepEqual(heard(["r1"], false), ["r3"]);
   });
 
   it("has the newest first, and nothing for a turn that said nothing", () => {
@@ -105,11 +130,13 @@ describe("a task that ended in a turn for others' mail", () => {
       messageId,
       turnItemId: null,
     });
+    const own = said("Fixed it.");
     assert.equal(
-      aivaResultText(said("Tests pass."), [said("No result.", null), said("Fixed it.")]),
+      aivaResultText(own, [said("Tests pass."), said("No result.", null), own]),
       "Tests pass.\n\nBefore that, for the same task:\nFixed it.",
     );
-    assert.equal(aivaResultText(said("Done."), []), "Done.");
+    const nothing = said("No result.", null);
+    assert.equal(aivaResultText(nothing, [nothing]), "No result.");
   });
 });
 
