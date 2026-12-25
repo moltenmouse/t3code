@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- workflow fixtures use files and the fake Claude CLI uses Node streams
+import type { EndedTurn } from "../../aiva/missedTurnEnd.ts";
 import { takeTokenHandoverRequests } from "../../aiva/oauthToken.ts";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
@@ -4147,6 +4148,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const liveSelectionChanges: Array<unknown> = [];
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
+      const endedTurns: Array<EndedTurn> = [];
       const continuationReceipts =
         yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
       const terminalReceipts =
@@ -4195,6 +4197,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               Effect.andThen(changes.notify),
             ),
         },
+        endedTurns: { offer: (turn) => Effect.sync(() => void endedTurns.push(turn)) },
         queryRunner: {
           allocateSessionId:
             options?.allocateSessionId ??
@@ -4378,6 +4381,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         renameCalls,
         liveSelectionChanges,
         continuationRequests,
+        endedTurns,
         continuationReceipts,
         events,
         terminalReceipts,
@@ -28777,6 +28781,242 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+    );
+  });
+
+  describe("a turn's end t3 missed (Aiva P52)", () => {
+    const state = (value: "idle" | "running" | "requires_action") =>
+      claudeSdkFrame({
+        type: "system",
+        subtype: "session_state_changed",
+        state: value,
+        uuid: `state-${value}`,
+        session_id: WAKE_NATIVE_SESSION,
+      });
+    type Harness = Effect.Success<typeof makeWakeHarness>;
+    const turnInput = (harness: Harness, now: DateTime.Utc) =>
+      makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make("attempt-idle"),
+        text: "Do the work.",
+        attachments: [],
+      });
+    /** A turn Claude has taken up and answers in. */
+    const working = Effect.fnUntraced(function* (harness: Harness) {
+      yield* harness.runtime.startTurn(turnInput(harness, yield* DateTime.now));
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          ...makeAssistantTextFrame({ uuid: "idle-answer", text: "Working on it." }),
+          user_message_uuid: harness.promptUuid(0),
+        }),
+      );
+    });
+    const layer = Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      NodeServices.layer,
+      NodeCrypto.layer,
+    );
+
+    it.effect("ends a turn whose result it let go, once Claude is idle", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* working(harness);
+        // Dropped as another turn's; if it was this turn's, only the idle after it tells.
+        yield* harness.offerAndWait(staleTaskNotificationResult);
+        assert.lengthOf(harness.terminalEvents(), 0);
+        yield* harness.offerAndWait(state("idle"));
+        yield* harness.awaitTerminal(1);
+        assert.equal(harness.terminalEvents()[0]?.status, "completed");
+        assert.lengthOf(harness.endedTurns, 1);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect.each(["limit", "signed out", "refused", "compaction", "limit, then more"] as const)(
+      "ends it as what it had recorded: %s",
+      (kind) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const compaction = kind === "compaction";
+          if (compaction) {
+            yield* harness.runtime.startTurn({
+              ...turnInput(harness, yield* DateTime.now),
+              message: { ...turnInput(harness, yield* DateTime.now).message, text: "/compact" },
+            });
+          } else yield* working(harness);
+          const signIn = kind === "signed out" || kind === "refused";
+          const refusal =
+            "Failed to authenticate. API Error: 403 Your organization does not have access to this model.";
+          if (!signIn) {
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "rate_limit_event",
+                rate_limit_info: {
+                  status: "rejected",
+                  rateLimitType: "seven_day",
+                  resetsAt: 1791804000,
+                },
+                uuid: "00000000-0000-4000-8000-000000000991",
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            );
+          }
+          yield* harness.offerAndWait(
+            compaction
+              ? claudeSdkFrame({
+                  type: "system",
+                  subtype: "status",
+                  status: null,
+                  compact_result: "failed",
+                  compact_error: "Could not compact.",
+                  user_message_uuid: harness.promptUuid(0),
+                  uuid: "00000000-0000-4000-8000-000000000992",
+                  session_id: WAKE_NATIVE_SESSION,
+                })
+              : makeAssistantErrorFrame({
+                  uuid: "00000000-0000-4000-8000-000000000992",
+                  error: signIn ? "authentication_failed" : "rate_limit",
+                  ...(kind === "refused" ? { text: refusal } : {}),
+                }),
+          );
+          if (kind === "limit, then more") {
+            yield* harness.offerAndWait(
+              makeAssistantTextFrame({ uuid: "idle-went-on", text: "Going on." }),
+            );
+          }
+          yield* harness.offerAndWait(staleTaskNotificationResult);
+          assert.lengthOf(harness.terminalEvents(), 0);
+          yield* harness.offerAndWait(state("idle"));
+          yield* harness.awaitTerminal(1);
+          const failure = harness.terminalEvents()[0]?.failure;
+          if (kind === "limit, then more") {
+            assert.equal(harness.terminalEvents()[0]?.status, "completed");
+            return;
+          }
+          assert.equal(harness.terminalEvents()[0]?.status, "failed");
+          if (kind === "signed out") {
+            assert.equal(failure?.code, "authentication_failed");
+            assert.match(failure?.message ?? "", /could not authenticate/);
+            return;
+          }
+          if (kind === "refused") {
+            assert.equal(failure?.code, "api_error_403");
+            assert.equal(failure?.message, refusal);
+            return;
+          }
+          assert.equal(failure?.class, "usage_limit");
+          assert.equal(failure?.resetAt, "2026-10-12T11:20:00.000Z");
+          if (compaction) assert.equal(failure?.message, "Could not compact.");
+        }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("says which turn ended when Claude is idle, and when it starts one by itself", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* working(harness);
+        yield* harness.offerAndWait(wakeTaskStarted);
+        yield* harness.offerAndWait(turnOneResult);
+        yield* harness.awaitTerminal(1);
+        assert.lengthOf(harness.endedTurns, 0);
+        yield* harness.offerAndWait(state("idle"));
+        assert.lengthOf(harness.endedTurns, 1);
+        assert.equal(harness.endedTurns[0]?.attemptId, RunAttemptId.make("attempt-idle"));
+        assert.equal(harness.endedTurns[0]?.terminal.status, "completed");
+        yield* harness.offerAndWait(state("running"));
+        yield* harness.offerAndWait(wakeNotification);
+        yield* harness.offerAndWait(wakeAssistant);
+        assert.lengthOf(harness.continuationRequests, 1);
+        assert.lengthOf(harness.endedTurns, 2);
+        assert.lengthOf(harness.terminalEvents(), 1);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect(
+      "never ends a quiet turn without Claude's word: a long command, its own sub-agent, a question",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          yield* working(harness);
+          yield* harness.offerAndWait(state("running"));
+          yield* TestClock.adjust("12 hours");
+          yield* harness.offerAndWait(state("requires_action"));
+          yield* TestClock.adjust("12 hours");
+          yield* yieldTicks(50);
+          assert.lengthOf(harness.terminalEvents(), 0);
+          assert.lengthOf(harness.endedTurns, 0);
+        }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("doesn't take the idle of the turn before for a prompt Claude hasn't read", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(turnInput(harness, yield* DateTime.now));
+        yield* harness.offerAndWait(state("idle"));
+        yield* yieldTicks(50);
+        assert.lengthOf(harness.terminalEvents(), 0);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("leaves a turn that still owes a steer", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* working(harness);
+        const input = turnInput(harness, yield* DateTime.now);
+        yield* harness.runtime.steerTurn({
+          threadId: harness.threadId,
+          runId: input.runId,
+          providerThread: harness.providerThread,
+          providerTurnId: (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: "turn:attempt-idle",
+          }),
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("idle-steer"),
+            text: "Also this.",
+            attachments: [],
+          },
+        });
+        yield* harness.offerAndWait(state("idle"));
+        yield* yieldTicks(50);
+        assert.lengthOf(harness.terminalEvents(), 0);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("leaves a turn whose approval waits for its person", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn({
+          ...turnInput(harness, yield* DateTime.now),
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: "/workspace",
+          }),
+        });
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...makeAssistantTextFrame({ uuid: "idle-approval", text: "May I?" }),
+            user_message_uuid: harness.promptUuid(0),
+          }),
+        );
+        const canUseTool = harness.getOpenedOptions()?.canUseTool;
+        assert.isDefined(canUseTool);
+        yield* Effect.promise((signal) =>
+          canUseTool!(
+            "Bash",
+            { command: "make" },
+            { signal, toolUseID: "toolu_idle", requestId: "idle-approval" },
+          ),
+        ).pipe(Effect.forkScoped);
+        yield* Queue.take(harness.runtimeRequestReceipts);
+        yield* harness.offerAndWait(state("idle"));
+        yield* yieldTicks(50);
+        assert.lengthOf(harness.terminalEvents(), 0);
+      }).pipe(Effect.provide(layer)),
     );
   });
 });

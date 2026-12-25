@@ -1,6 +1,8 @@
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { aivaServerAllowRules } from "../../aiva/accessLevels.ts";
 import { aivaClaudeQueryOptions } from "../../aiva/threadConfig.ts";
+import { claudeRecordedFailure } from "../../aiva/claudeRecordedFailure.ts";
+import * as MissedTurnEnd from "../../aiva/missedTurnEnd.ts";
 import { aivaFullAccessApproves } from "../../aiva/approvals.ts";
 import { aivaSendToUserInstructions } from "../../aiva/sendToUserInstructions.ts";
 import {
@@ -5851,6 +5853,9 @@ interface ActiveClaudeTurnContext {
     readonly type: string | null;
     readonly resetAt: string | null;
   } | null;
+  // Aiva P52: what Claude's latest own message said went wrong; undefined before the first.
+  latestAssistantError: SDKAssistantMessage["error"] | null | undefined;
+  latestAssistantText: string;
   // Set while this turn's latest compaction status reports a failure, with
   // Claude's error text when it sent one.
   compactionFailure: { readonly message: string | undefined } | null;
@@ -6391,6 +6396,8 @@ export interface ClaudeAdapterV2Options {
     ) => Effect.Effect<void>;
   };
   readonly installationGate?: ProviderInstallationGate.ProviderInstallationGate["Service"];
+  /** Aiva P52: told of each turn Claude has ended, once Claude is idle or starts one by itself. */
+  readonly endedTurns?: Pick<MissedTurnEnd.EndedTurnsShape, "offer">;
 }
 
 export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
@@ -6811,6 +6818,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
           >(),
         );
+        // Aiva P52: the last turn each native thread ended.
+        const endedTurnsByNativeThread = new Map<string, MissedTurnEnd.EndedTurn>();
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
           new Map<string, Map<string, OrchestrationV2PendingBackgroundTask>>(),
         );
@@ -10847,6 +10856,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ],
             { concurrency: 1 },
           );
+          endedTurnsByNativeThread.set(input.context.nativeThreadId, {
+            threadId: input.context.input.threadId,
+            runId: input.context.input.runId,
+            attemptId: input.context.input.attemptId,
+            rootNodeId: input.context.input.rootNodeId,
+            terminal: terminalEvent,
+          });
           yield* Ref.update(activeTurn, (current) =>
             current?.providerTurnId === input.context.providerTurnId ? null : current,
           );
@@ -11274,6 +11290,51 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* offerWakeContinuation(wakeInput.nativeThreadId);
         });
 
+        // Aiva P52: t3 checks that the last turn Claude ended has ended for it too.
+        const offerEndedTurn = (nativeThreadId: string) => {
+          const ended = endedTurnsByNativeThread.get(nativeThreadId);
+          return ended === undefined || adapterOptions.endedTurns === undefined
+            ? Effect.void
+            : adapterOptions.endedTurns.offer(ended);
+        };
+
+        // Aiva P52: Claude is idle, so a turn it had begun is over even if t3 couldn't tell from its result. A turn
+        // still owed something stays: a steer, a Stop, a request waiting, or a prompt Claude hasn't taken up.
+        const settleIdle = Effect.fnUntraced(function* (query: ClaudeLiveQueryContext) {
+          if ((yield* Ref.get(queryContext)) !== query || query.stopping) return;
+          const context = yield* Ref.get(activeTurn);
+          if (context !== null) {
+            const begun =
+              context.promptUuid === null
+                ? context.nativeWakeStarted
+                : context.promptEcho === "confirmed" || context.promptStarted;
+            if (
+              !begun ||
+              context.input.resume === true ||
+              context.heldRootFrames.length > 0 ||
+              context.pendingSteers.size > 0 ||
+              context.heldResult !== undefined ||
+              (yield* Ref.get(steeredTurns)).has(context.providerTurnId) ||
+              (yield* Ref.get(interruptedTurns)).has(context.providerTurnId) ||
+              (yield* Ref.get(pendingRuntimeRequests)).size > 0
+            )
+              return;
+            yield* Effect.logWarning("aiva.claude-idle-ended-turn", {
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              providerTurnId: context.providerTurnId,
+            });
+            const failure = claudeRecordedFailure(context);
+            yield* finalizeActiveTurn({
+              context,
+              status: failure === null ? "completed" : "failed",
+              completedAt: yield* DateTime.now,
+              ...(failure === null ? {} : { failure }),
+            });
+          }
+          yield* offerEndedTurn(query.nativeThreadId);
+        });
+
         const offerWakeContinuation = Effect.fnUntraced(function* (nativeThreadId: string) {
           const route = (yield* Ref.get(lastTurnRouteByNativeThread)).get(nativeThreadId);
           if (route === undefined) {
@@ -11330,6 +11391,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             clearIfCurrent: retire,
             onRunEndedWithoutStarting: retire,
           });
+          yield* offerEndedTurn(nativeThreadId);
         });
 
         // Drops what the unstarted continuation would have shown. Starts of subagents still running stay
@@ -12274,6 +12336,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               // Subagent uuids exist only in the sidechain transcript, so resume and fork cannot target them.
               context.nativeMessageCursor = message.uuid;
+              context.latestAssistantError = message.error ?? null;
+              context.latestAssistantText = textFromClaudeContent(message.message.content);
               context.latestAssistantRateLimit =
                 message.error === "rate_limit" ? { type: null, resetAt: null } : null;
               if (message.error === "rate_limit" && isClaudeBlockedAssistantRateLimit(message)) {
@@ -14788,6 +14852,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
                 Effect.suspend(() => {
+                  if (message.type === "system" && message.subtype === "session_state_changed") {
+                    return message.state === "idle" ? settleIdle(context) : Effect.void;
+                  }
                   let firstInit = false;
                   if (
                     (message.type === "assistant" || message.type === "user") &&
@@ -15126,6 +15193,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               rejectedRateLimitTypes: new Set(),
               rateLimitResetTimes: new Map(),
               latestAssistantRateLimit: null,
+              latestAssistantError: undefined,
+              latestAssistantText: "",
               compactionFailure: null,
               nativeSessionTitle: null,
               steeredSegmentUsage: [],
@@ -16573,6 +16642,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
     const queryRunner = yield* ClaudeAgentSdkQueryRunner;
     const serverConfig = yield* ServerConfig.ServerConfig;
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    const endedTurns = yield* MissedTurnEnd.EndedTurns;
     const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
     const baseEnvironment = yield* mergeClaudeProcessEnvironment(
       { ...config, enabled },
@@ -16597,6 +16667,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       idAllocator,
       queryRunner,
       continuationRequests,
+      endedTurns,
       installationGate,
       ...hooks,
     });

@@ -20,6 +20,7 @@ import type { SqlError } from "effect/sql/SqlError";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as MissedTurnEnd from "../../aiva/missedTurnEnd.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
@@ -349,7 +350,9 @@ export function layerWithRegistry<Error>(
   const layerDatabase = options.databaseLayer ?? SqlitePersistence.layerMemory;
   // Share one continuation queue across adapters, orchestrator, and worker through layer memoization.
   const layerContinuationRequests =
-    options.runContinuationWorker === true ? ProviderContinuationRequests.layer : Layer.empty;
+    options.runContinuationWorker === true
+      ? Layer.merge(ProviderContinuationRequests.layer, MissedTurnEnd.layerEndedTurns)
+      : Layer.empty;
   const layerProvidedRegistry = registryLayer.pipe(
     Layer.provide(Layer.merge(layerContinuationRequests, McpProviderSessions.layer)),
   );
@@ -596,6 +599,20 @@ export function layerWithRegistry<Error>(
               layerContinuationRequests,
               layerThreadManagementProvided,
               IdAllocator.layer,
+            ),
+          ),
+          // Aiva P52: as in production's runtimeLayer.
+          Layer.merge(
+            MissedTurnEnd.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  layerContinuationRequests,
+                  layerRunExecutionServiceProvided,
+                  layerEventSinkProvided,
+                  layerStores,
+                  IdAllocator.layer,
+                ),
+              ),
             ),
           ),
         )
