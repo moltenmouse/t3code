@@ -149,7 +149,7 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
       store.getThreadRecords(id, fields, filter).pipe(
         Effect.tap(() => {
           const effect = duringWithdrawal;
-          if (effect === undefined || filter?.messageRunIds === undefined) return Effect.void;
+          if (effect === undefined || filter?.subagentRunIds === undefined) return Effect.void;
           duringWithdrawal = undefined;
           return effect;
         }),
