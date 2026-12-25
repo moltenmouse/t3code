@@ -5,6 +5,7 @@ import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
 
 import * as AivaReadIndexes from "../aiva/readIndexes.ts";
+import { aivaReportsJoin } from "../aiva/reportQueue.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -1039,7 +1040,9 @@ function preserveRunRecordedFields(
       ? { delegatedCompletion: current.delegatedCompletion }
       : {}),
     // aiva P51: a turn can become a task while it runs; its provider run writes it without.
-    ...(next.delegatedTaskId === undefined && current.delegatedTaskId !== undefined
+    ...(aivaReportsJoin() &&
+    next.delegatedTaskId === undefined &&
+    current.delegatedTaskId !== undefined
       ? { delegatedTaskId: current.delegatedTaskId }
       : {}),
     ...(next.restartCancelledBackgroundWork === undefined &&
@@ -2762,7 +2765,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     keepRecordedRunField(
                       keepRecordedRunField(
                         // aiva P51: see preserveRunRecordedFields.
-                        keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedTaskId"),
+                        aivaReportsJoin()
+                          ? keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedTaskId")
+                          : sql`excluded.payload_json`,
                         "$.delegatedCompletion",
                       ),
                       "$.restartCancelledBackgroundWork",

@@ -414,7 +414,6 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           yield* world.open(turn);
           yield* world.restart;
           assert.isTrue((yield* world.waitingReports)[0]?.run.queueHeld);
-          yield* world.drop(world.parent, "provider-runtime.continue");
           // The turn for Ann's report fails as well, with nothing new since it started.
           yield* world.play(anns, "completed", "Ann is done.");
           const reading = yield* world.nextStarted(turn);
@@ -496,32 +495,42 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
     );
 
     it.effect(
-      "keeps a person's messages behind the turn a restart cut off, till that has gone on",
+      "keeps a person's messages behind the turn a restart cut off, unless another turn ran first",
       () =>
         Effect.gen(function* () {
-          const world = yield* working("goes-on", ["ann", "bob"]);
-          const [ann, bob] = world.children;
-          const slow = yield* world.send(bob!.threadId, "parent", "Take your time.");
-          yield* world.play(slow, "running");
-          yield* world.play(world.turn, "completed", "Asked Bob.");
-          const turn = yield* world.send(world.parent, "person", "Go on.");
-          yield* world.play(turn, "running");
-          yield* turnOf(world, ann!.threadId, "parent", "Ann is done.");
-          yield* reported(world, "Ann is done.");
-          const person = yield* world.send(world.parent, "person", "Hello.", "queue_after_active");
-          yield* world.open(turn);
-          yield* world.restart;
-          yield* world.play(slow, "completed", "Bob is done.");
-          let last = turn;
-          for (const says of ["Bob is done.", "Ann is done."]) {
-            last = yield* world.nextStarted(last);
-            assert.include(yield* textOf(world, last), says);
-            if (says.startsWith("Ann"))
-              yield* world.drop(world.parent, "provider-runtime.continue");
-            yield* world.play(last, "running");
-            yield* world.play(last, "completed", "Read.");
+          for (const first of ["the turn goes on", "a report", "a quick report"] as const) {
+            const world = yield* working(`goes-on-${first.length}`, ["ann", "bob"]);
+            const [ann, bob] = world.children;
+            const slow = yield* world.send(bob!.threadId, "parent", "Take your time.");
+            yield* world.play(slow, "running");
+            yield* world.play(world.turn, "completed", "Asked Bob.");
+            const turn = yield* world.send(world.parent, "person", "Go on.");
+            yield* world.play(turn, "running");
+            yield* turnOf(world, ann!.threadId, "parent", "Ann is done.");
+            yield* reported(world, "Ann is done.");
+            const person = yield* world.send(
+              world.parent,
+              "person",
+              "Hello.",
+              "queue_after_active",
+            );
+            yield* world.open(turn);
+            yield* world.restart;
+            if (first === "the turn goes on") yield* world.deliver;
+            yield* world.play(slow, "completed", "Bob is done.");
+            if (first === "the turn goes on") yield* reported(world, "Bob is done.");
+            const next = yield* world.nextStarted(turn);
+            assert.equal(
+              next.restartContinuationOfRunId,
+              first === "the turn goes on" ? turn.id : undefined,
+            );
+            yield* world.play(next, "running");
+            // t3's worker finds that another turn has run, and doesn't have the first go on. A quick
+            // turn is over before it looks: it leaves these for last when t3 starts.
+            if (first === "a report") yield* world.deliver;
+            yield* world.play(next, "completed", "Done.");
+            assert.equal((yield* world.nextStarted(next)).id, person.id, first);
           }
-          assert.equal((yield* world.nextStarted(last)).id, person.id);
         }),
     );
 
@@ -600,24 +609,26 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
               yield* reported(world, `Answered the mail ${index}.`);
               continue;
             }
-            // Another turn runs as the message is sent again, and fails: the message is held behind it.
+            // Another turn runs as the message is sent again, and fails; a Stop then holds the message.
             const busy = yield* world.send(threadId, "quiet", "You have more mail.");
             yield* world.play(busy, "running");
             yield* world.resend(quiet, `Do ${index}.`);
             const again = (yield* world.read(threadId)).runs.find(
               (run) => run.status === "queued" && run.delegatedTaskId === taskId,
             )!;
+            if (then === "is removed") yield* world.stopped(busy);
             yield* world.play(busy, "failed", undefined, "provider");
-            yield* world.until(
-              "the message is held",
-              world
-                .read(threadId)
-                .pipe(
-                  Effect.map(
-                    ({ runs }) => runs.find((run) => run.id === again.id)?.queueHeld === true,
+            if (then === "is removed")
+              yield* world.until(
+                "the message is held",
+                world
+                  .read(threadId)
+                  .pipe(
+                    Effect.map(
+                      ({ runs }) => runs.find((run) => run.id === again.id)?.queueHeld === true,
+                    ),
                   ),
-                ),
-            );
+              );
             yield* world.captured(busy);
             assert.isNull((yield* task).result, then);
             if (then === "is removed") {
@@ -625,11 +636,6 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
               yield* reported(world, taskId);
               assert.notEqual((yield* task).status, "completed");
             } else {
-              yield* world.orchestrator.dispatch({
-                type: "queue.resume",
-                commandId: world.commandId(),
-                threadId,
-              });
               const run = yield* world.nextStarted(busy);
               yield* world.play(run, "running");
               yield* world.play(run, "completed", `Did ${index}.`);
@@ -638,6 +644,117 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
             assert.notInclude((yield* task).result ?? "", `Answered the mail ${index}.`);
           }
         }),
+    );
+
+    it.effect("gets what it asked for though the turn it was written into fails", () =>
+      Effect.gen(function* () {
+        const world = yield* working("lost", ["ann"]);
+        const { threadId } = world.children[0]!;
+        const quiet = yield* world.send(threadId, "quiet", "You have mail.");
+        yield* world.play(quiet, "running");
+        yield* world.open(quiet);
+        yield* world.send(threadId, "parent", "Do it.", { steer: quiet.id });
+        yield* world.play(quiet, "failed", undefined, "provider");
+        yield* world.resend(quiet, "Do it.");
+        const run = yield* world.nextStarted(quiet);
+        assert.equal(yield* textOf(world, run), "Do it.");
+        // It's tried once: the parent hears of it if that fails too.
+        yield* world.play(run, "running");
+        yield* world.play(run, "failed", undefined, "provider");
+        yield* reported(world, "[failed]");
+        assert.isFalse(
+          (yield* world.read(threadId)).runs.some((row) =>
+            ["queued", "starting"].includes(row.status),
+          ),
+        );
+      }),
+    );
+
+    it.effect("gets what a child had queued before a Stop, once the child has worked since", () =>
+      Effect.gen(function* () {
+        const world = yield* working("stopped-child", ["ann"]);
+        const { threadId } = world.children[0]!;
+        const first = yield* world.send(threadId, "parent", "One.");
+        yield* world.play(first, "running");
+        const queued = yield* world.send(threadId, "parent", "Two.", "queue_after_active");
+        yield* world.stopped(first);
+        yield* world.play(first, "failed", undefined, "provider");
+        yield* world.until(
+          "t3 holds the queue",
+          world
+            .read(threadId)
+            .pipe(
+              Effect.map(
+                ({ runs }) => runs.find((run) => run.id === queued.id)?.queueHeld === true,
+              ),
+            ),
+        );
+        const since = yield* world.send(threadId, "parent", "Three.");
+        yield* world.play(since, "running");
+        yield* world.play(since, "failed", undefined, "provider");
+        assert.equal((yield* world.nextStarted(since)).id, queued.id);
+      }),
+    );
+
+    it.effect("takes what a person had queued before their Stop once they write into a turn", () =>
+      Effect.gen(function* () {
+        const world = yield* working("stop-steer", ["ann"]);
+        const slow = yield* world.send(world.children[0]!.threadId, "parent", "Take your time.");
+        yield* world.play(slow, "running");
+        yield* world.play(world.turn, "completed", "Asked Ann.");
+        const turn = yield* world.send(world.parent, "person", "Go on.");
+        yield* world.play(turn, "running");
+        const queued = yield* world.send(world.parent, "person", "Queued.", "queue_after_active");
+        yield* world.stopped(turn);
+        yield* world.play(turn, "failed", undefined, "provider");
+        yield* world.play(slow, "completed", "Ann is done.");
+        const report = yield* world.nextStarted(turn);
+        yield* world.play(report, "running");
+        yield* world.steer(report, "person", "And go on.");
+        yield* world.play(report, "completed", "Read.");
+        assert.equal((yield* world.nextStarted(report)).id, queued.id);
+      }),
+    );
+
+    it.effect("gets a completed task from a turn for others' mail that a restart cut off", () =>
+      Effect.gen(function* () {
+        const world = yield* working("cut-off", ["ann"]);
+        const { threadId } = world.children[0]!;
+        const quiet = yield* world.send(threadId, "quiet", "You have mail.");
+        yield* world.play(quiet, "running");
+        yield* world.steer(quiet, "parent", "Do it.");
+        yield* world.restart;
+        yield* world.deliver;
+        const again = yield* world.nextStarted(quiet);
+        assert.equal(again.restartContinuationOfRunId, quiet.id);
+        yield* world.play(again, "running");
+        yield* world.play(again, "completed", "Did it.");
+        // The restart ended the parent's turn too, so it's told right away.
+        const text = yield* textOf(world, yield* world.nextStarted(world.turn));
+        assert.include(text, "[completed]:\nDid it.");
+      }),
+    );
+
+    it.effect("gets what a child at its first task answered in a turn for others' mail", () =>
+      Effect.gen(function* () {
+        const world = yield* working("first", []);
+        const { threadId } = yield* world.child("ann", world.turn, "running");
+        const asked = (yield* world.read(threadId)).runs[0]!;
+        const own = yield* world.child("own", asked);
+        const work = yield* world.send(own.threadId, "agent", "Build half.");
+        yield* world.play(work, "running");
+        yield* world.play(asked, "completed", "Waiting for the other half.");
+        const mail = yield* world.send(threadId, "quiet", "You have mail.");
+        yield* world.play(mail, "running");
+        yield* world.steer(mail, "parent", "Which port?");
+        yield* world.play(mail, "completed", "Port 1.");
+        yield* world.play(work, "completed", "Half.");
+        const last = yield* world.nextStarted(mail);
+        yield* world.play(last, "running");
+        yield* world.play(last, "completed", "Built it.");
+        yield* reported(world, "Built it.");
+        yield* reported(world, "Port 1.");
+      }),
     );
 
     it.effect("has a task end as its own turn did, however a turn for others' mail ends", () =>
@@ -663,6 +780,37 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           );
           assert.equal(card?.type === "subagent" ? card.result : undefined, task.result);
         }
+      }),
+    );
+
+    it.effect("still stops a task that no turn has any more, and only that", () =>
+      Effect.gen(function* () {
+        const world = yield* working("lost-task", ["ann", "bob"]);
+        const [ann, bob] = world.children;
+        // t3 before this patch lost the task of a turn that was given it while it ran.
+        const lost = yield* world.lostTask(ann!);
+        const quiet = yield* world.send(bob!.threadId, "quiet", "You have mail.");
+        yield* world.play(quiet, "running");
+        yield* world.steer(quiet, "parent", "Do it.");
+        const given = (yield* world.read(bob!.threadId)).runs.find((run) => run.id === quiet.id)!;
+        yield* world.play(world.turn, "completed", "Asked them.");
+        yield* world.orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: world.commandId(),
+          threadId: world.parent,
+        });
+        const status = (id: string | undefined) =>
+          world
+            .read(world.parent)
+            .pipe(Effect.map(({ subagents }) => subagents.find((row) => row.id === id)?.status));
+        assert.equal(yield* status(lost), "cancelled");
+        assert.equal(yield* status(given.delegatedTaskId), "running");
+        // Its turn ends, and the task with it: it isn't lost.
+        yield* world.play(quiet, "interrupted");
+        yield* world.until(
+          "the task ends",
+          status(given.delegatedTaskId).pipe(Effect.map((now) => now === "interrupted")),
+        );
       }),
     );
 

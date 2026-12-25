@@ -432,7 +432,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
           ownerNodeId: null,
           nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" as const },
           nativeConversationHeadRef: null,
-          status: "active" as const,
+          status: status === "running" ? ("active" as const) : ("idle" as const),
           firstRunOrdinal: 1,
           lastRunOrdinal: ordinal,
           handoffIds: [],
@@ -525,10 +525,14 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     ]);
   });
 
-  /** A sub-session (of the parent, or of one of its children) whose task ended and was reported before the test. */
+  /**
+   * A sub-session (of the parent, or of one of its children) whose task ended and was reported before the test, or
+   * that is still at its first one.
+   */
   const child = Effect.fn("reportQueue.child")(function* (
     title: string,
     owner: OrchestrationV2Run,
+    status: "running" | "completed" = "completed",
   ) {
     const above = owner.threadId;
     const now = yield* DateTime.now;
@@ -553,7 +557,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
         },
       },
     ]);
-    const run = yield* seedRun(threadId, 1, "completed");
+    const run = yield* seedRun(threadId, 1, status);
     const task: OrchestrationV2Subagent = {
       id: taskId,
       threadId: above,
@@ -576,6 +580,19 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       completedAt: now,
       updatedAt: now,
     };
+    if (status === "running") {
+      const { completionDelivery: _none, ...open } = task;
+      yield* write([
+        {
+          ...scope,
+          type: "subagent.updated" as const,
+          threadId: above,
+          occurredAt: now,
+          payload: { ...open, status, result: null, completedAt: null },
+        },
+      ]);
+      return { threadId, taskId, title };
+    }
     yield* write([
       {
         ...scope,
@@ -610,6 +627,29 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       },
     ]);
     return { threadId, taskId, title };
+  });
+
+  /** A follow-up of a finished child that runs on in the parent, though no run of the child has it. */
+  const lostTask = Effect.fn("reportQueue.lostTask")(function* (of: {
+    readonly threadId: ThreadId;
+    readonly taskId: NodeId;
+  }) {
+    const now = yield* DateTime.now;
+    const above = yield* read(parent);
+    const { completionDelivery: _none, ...task } = above.subagents.find(
+      (row) => row.id === of.taskId,
+    )!;
+    const id = NodeId.make(next("lost"));
+    yield* write([
+      {
+        ...scope,
+        type: "subagent.updated" as const,
+        threadId: parent,
+        occurredAt: now,
+        payload: { ...task, id, status: "running", result: null, completedAt: null },
+      },
+    ]);
+    return id;
   });
 
   /** Sends as Aiva's sidecar, an agent's tools or a person's app does; the run it started or queued. */
@@ -680,7 +720,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
 
   /** t3's worker sends what was written into turns; no turn is started, as no provider runs. */
   const deliver = Effect.gen(function* () {
-    const startNone = Effect.forEach(threadIds, (threadId) =>
+    const startNone = Effect.forEach([parent, ...threadIds], (threadId) =>
       outbox.cancelUnsettled({
         threadId,
         effectTypes: ["provider-turn.start", "provider-turn.restart"],
@@ -847,6 +887,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     drop,
     during,
     happened,
+    lostTask,
     nextStarted,
     open,
     orchestrator,

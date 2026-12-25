@@ -3883,37 +3883,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  // aiva P51: a person's Stop holds what they had queued until something of their own is sent or
-  // starts after it. A report's turn starting since doesn't count.
-  const aivaStoppedByPerson = Effect.fn("Orchestrator.aivaStoppedByPerson")(function* (
+  // aiva P51: which held messages a Stop still holds: a person's until they send or write something
+  // after it, as a report's turn starting since isn't their doing; others' until any run started.
+  const aivaHeldByStop = Effect.fn("Orchestrator.aivaHeldByStop")(function* (
     threadId: ThreadId,
     runs: ReadonlyArray<OrchestrationV2Run>,
+    held: ReadonlyArray<OrchestrationV2Run>,
   ) {
     const { turnItems: stops } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
       turnItemTypes: ["run_interrupt_request"],
     });
-    if (!stoppedSinceLastStart([], stops)) return false;
-    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
-      messageIds: runs.map((run) => run.userMessageId),
-    });
-    const persons = new Set(
-      messages
-        .filter((message) => message.createdBy === "user" && message.scheduledTaskId === undefined)
-        .map((message) => message.id),
+    if (!stoppedSinceLastStart([], stops)) return new Set<RunId>();
+    const sinceStop = (startedAt: DateTime.Utc) => !stoppedSinceLastStart([{ startedAt }], stops);
+    const runOf = new Map(
+      runs
+        .filter((run) => run.completedAt === null || sinceStop(run.completedAt))
+        .map((run) => [run.userMessageId, run]),
     );
-    const sent: Array<Pick<OrchestrationV2Run, "startedAt">> = [];
-    for (const run of runs) {
-      if (!persons.has(run.userMessageId)) continue;
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageRoles: ["user"],
+      messageRunIds: [...runOf.values()].map((run) => run.id),
+    });
+    const persons = messages.filter(
+      (message) => message.createdBy === "user" && message.scheduledTaskId === undefined,
+    );
+    for (const { id, createdAt } of persons) {
+      const run = runOf.get(id);
       // One sent again, as the turn it was written into didn't take it, is as old as it was.
-      const steer = yield* effectOutbox.firstSteer(threadId, run.userMessageId);
-      sent.push({
-        startedAt: Option.match(steer, {
-          onNone: () => run.startedAt ?? run.requestedAt,
-          onSome: ({ createdAt }) => DateTime.makeUnsafe(createdAt),
-        }),
-      });
+      const steer = Option.getOrUndefined(yield* effectOutbox.firstSteer(threadId, id));
+      const sentAt =
+        steer === undefined ? (run?.startedAt ?? createdAt) : DateTime.makeUnsafe(steer.createdAt);
+      if (sinceStop(sentAt)) return new Set<RunId>();
     }
-    return stoppedSinceLastStart(sent, stops);
+    const stopped = stoppedSinceLastStart(runs, stops);
+    const theirs = new Set(persons.map((message) => message.id));
+    return new Set(
+      held.filter((run) => stopped || theirs.has(run.userMessageId)).map((run) => run.id),
+    );
   });
 
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
@@ -3989,18 +3995,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     const now = yield* DateTime.now;
     if (usageLimitHoldsQueue(projection, projection.thread.modelSelection.instanceId, now)) return;
-    // A restart continuation still to come goes first; its completion releases the rest. A
-    // report's turn can have run since the one it continues.
-    if (options?.unlessContinuing === true) {
-      for (const run of projection.runs) {
-        if (run.status === "completed" || run.status === "queued") continue;
-        if (yield* awaitsRestartContinuation(run)) return;
-      }
+    // A restart continuation still to come goes first; its completion releases the rest. An
+    // earlier run's never comes: t3 doesn't continue one that another ran after.
+    const latest = latestExecutedRun(projection.runs);
+    if (latest !== null && options?.unlessContinuing === true) {
+      if (yield* awaitsRestartContinuation(latest)) return;
     }
-    if (yield* aivaStoppedByPerson(threadId, projection.runs)) return;
+    const stopped = yield* aivaHeldByStop(threadId, projection.runs, held);
     // One for another account that is out of usage stays: the released queue would stop at it.
     const released: Array<OrchestrationV2Run> = [];
     for (const run of held) {
+      if (stopped.has(run.id)) continue;
       const { instanceId } = yield* aivaQueuedRunSelection(projection, run);
       if (!usageLimitHoldsQueue(projection, instanceId, now)) released.push(run);
     }
@@ -4022,11 +4027,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   /**
-   * aiva P51: a session that only waits for its sub-sessions has nothing else to wake it, so its held reports get a
-   * turn once: after a failed turn, or as another result joins one. A report's own turn that fails gives no other
-   * report one, unless that came in since.
+   * aiva P51: nothing else wakes a session that only waits for its sub-sessions, or that was given a task behind a
+   * failed turn. So its held reports and tasks get a turn once: after a failed turn, or as another result joins a
+   * report. A report's own turn that fails gives no other report one, unless that came in since.
    */
-  const aivaWakeForHeldReports = Effect.fn("Orchestrator.aivaWakeForHeldReports")(function* (
+  const aivaWakeForHeldWork = Effect.fn("Orchestrator.aivaWakeForHeldWork")(function* (
     threadId: ThreadId,
     failedRunId?: RunId,
   ) {
@@ -4055,7 +4060,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         )
         .map((message) => message.id),
     );
-    const only = held.filter((run) => reports.has(run.userMessageId)).map((run) => run.id);
+    const only = held
+      .filter((run) => run.delegatedTaskId !== undefined || reports.has(run.userMessageId))
+      .map((run) => run.id);
     if (only.length === 0) return;
     yield* aivaReleaseHolds(threadId, { unlessContinuing: true, only });
     const still = yield* projectionStore.getHeldQueuedRuns(threadId);
@@ -11729,6 +11736,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       answered.add(runId);
     }
+    // A turn that goes on with another after a restart has the messages that one took.
+    for (const { id, restartContinuationOfRunId: source } of quiet)
+      if (source !== undefined && answered.has(source)) answered.add(id);
     return answered;
   });
 
@@ -17229,7 +17239,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? childControls.runs.filter((run) => run.delegatedTaskId === undefined)
           : taskRuns;
       const ended = delegatedTaskTerminalStatus(runOutcome(latestRun)) !== null;
-      const answered = ended ? yield* aivaAnsweredIn(childThreadId, taskRuns) : new Set<RunId>();
+      const answered = ended ? yield* aivaAnsweredIn(childThreadId, ownRuns) : new Set<RunId>();
       if (answered === undefined) return;
       const childRun =
         ended &&
@@ -17559,7 +17569,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // aiva P51: it joined a report that waits; one that's held needs a turn to be read.
       if (!completionPlan.offer && completionPlan.message !== undefined)
-        yield* aivaWakeForHeldReports(parentThreadId).pipe(
+        yield* aivaWakeForHeldWork(parentThreadId).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Failed to wake a session for its held reports", {
               threadId: parentThreadId,
@@ -18856,6 +18866,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );
+      // aiva P51: the turn it was written into failed, and that holds it.
+      if (command.type === "message.dispatch")
+        yield* mapDispatchError(command)(
+          aivaWakeForHeldWork(command.threadId, command.steerFollowUpOfRunId),
+        );
     }
 
     return {
@@ -19174,7 +19189,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }),
               ),
               Effect.andThen(
-                run.status === "failed" ? aivaWakeForHeldReports(threadId, run.id) : Effect.void,
+                run.status === "failed" ? aivaWakeForHeldWork(threadId, run.id) : Effect.void,
               ),
             ),
           )
