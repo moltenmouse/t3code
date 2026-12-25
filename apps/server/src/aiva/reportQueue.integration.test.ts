@@ -956,6 +956,130 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    /** Two requests to Cat, whose own answers reach her in one turn, which ends both. */
+    const twoInOne = Effect.fn("twoInOne")(function* (name: string) {
+      const world = yield* working(name, ["cat"]);
+      const cat = world.children[0]!.threadId;
+      const [before] = (yield* world.read(cat)).runs;
+      const [ga, gb] = yield* Effect.forEach(["ga", "gb"], (title) => world.child(title, before!));
+      const ask = Effect.fn("ask")(function* (what: string, of: { readonly threadId: typeof cat }) {
+        const run = yield* world.send(cat, "parent", what);
+        yield* world.play(run, "running");
+        const part = yield* world.send(of.threadId, "agent", what);
+        yield* world.play(run, "completed", `Asked for it: ${what}`);
+        return { run, part };
+      });
+      const one = yield* ask("Build one.", ga!);
+      const two = yield* ask("Build two.", gb!);
+      yield* world.play(one.part, "completed", "One is built.");
+      const both = yield* world.nextStarted(two.run);
+      yield* world.play(both, "running");
+      yield* world.open(both);
+      yield* world.play(two.part, "completed", "Two is built.");
+      yield* world.until(
+        "Cat has both in one turn",
+        world.deliver.pipe(
+          Effect.andThen(world.read(cat)),
+          Effect.map(
+            ({ messages }) =>
+              messages.filter((row) => row.runId === both.id && row.delegatedCompletion).length ===
+              2,
+          ),
+        ),
+      );
+      yield* world.play(both, "completed", "Both are built.");
+      const parent = world.read(world.parent);
+      const tasks = parent.pipe(
+        Effect.map(({ subagents }) =>
+          subagents.filter((row) => row.childThreadId === cat && row.result !== "cat is ready."),
+        ),
+      );
+      yield* world.until(
+        "both tasks end",
+        tasks.pipe(
+          Effect.map((all) => all.length === 2 && all.every((row) => row.status === "completed")),
+        ),
+      );
+      /** The reports the parent was sent for a task. */
+      const reportsOf = (id: string) =>
+        parent.pipe(
+          Effect.map(({ messages }) =>
+            messages.filter((row) => row.delegatedCompletion?.taskIds.some((task) => task === id)),
+          ),
+        );
+      return { world, tasks, reportsOf };
+    });
+
+    it.effect("gets both answers when one turn of a child ends two of its tasks", () =>
+      Effect.gen(function* () {
+        const { tasks, reportsOf } = yield* twoInOne("two-in-one");
+        for (const task of yield* tasks) {
+          assert.include(task.result, "Both are built.");
+          assert.lengthOf(yield* reportsOf(task.id), 1);
+        }
+      }),
+    );
+
+    it.effect.each(["there", "stopped", "archived"] as const)(
+      "hears at start of a task an older t3 left open that way, unless it was stopped or archived (%s)",
+      (state) =>
+        Effect.gen(function* () {
+          const { world, tasks, reportsOf } = yield* twoInOne(`left-open-${state}`);
+          // The parent has read what it was told and is done.
+          yield* world.play(world.turn, "completed", "Asked Cat.");
+          const reads = yield* world.nextStarted(world.turn);
+          yield* world.play(reads, "running");
+          yield* world.play(reads, "completed", "Good.");
+          yield* world.until(
+            "the reports are delivered",
+            tasks.pipe(
+              Effect.map((all) =>
+                all.every((row) => row.completionDelivery?.state === "delivered"),
+              ),
+            ),
+          );
+          const command = (type: "thread.stop" | "thread.archive") =>
+            world.orchestrator.dispatch({
+              type,
+              commandId: world.commandId(),
+              threadId: world.parent,
+            });
+          if (state === "archived") yield* command("thread.archive");
+          const { completedAt: _ended, ...task } = (yield* tasks)[1]!;
+          const told = (yield* reportsOf(task.id)).length;
+          yield* world.write([
+            {
+              type: "subagent.updated" as const,
+              threadId: world.parent,
+              occurredAt: task.updatedAt,
+              payload: {
+                ...task,
+                status: "running",
+                result: null,
+                completedAt: null,
+                completionDelivery: { state: "pending", observedByRunId: null },
+              },
+            },
+          ]);
+          if (state === "stopped") yield* command("thread.stop");
+          const now = tasks.pipe(Effect.map((all) => all.find((row) => row.id === task.id)!));
+          assert.equal((yield* now).status, "running");
+          yield* world.orchestrator.recoverDelegatedTasks;
+          assert.equal((yield* now).status, "completed");
+          assert.include((yield* now).result, "Both are built.");
+          const wakes = state === "there" ? 1 : 0;
+          yield* world.until(
+            "the parent is told",
+            reportsOf(task.id).pipe(Effect.map((all) => all.length === told + wakes)),
+          );
+          if (wakes === 0) assert.equal((yield* now).completionDelivery?.state, "disposed");
+          // Once only.
+          yield* world.orchestrator.recoverDelegatedTasks;
+          yield* world.deliver;
+          assert.lengthOf(yield* reportsOf(task.id), told + wakes);
+        }),
+    );
+
     it.effect("gets what a child says of its own work that ended in a turn for others' mail", () =>
       Effect.gen(function* () {
         const world = yield* working("background", ["ann", "bob"]);
