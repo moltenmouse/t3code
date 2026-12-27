@@ -896,6 +896,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     read,
     reportsWaitingIn,
     resend,
+    recover: recovery.recover,
     restart,
     seedRun,
     send,
