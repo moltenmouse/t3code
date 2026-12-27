@@ -33,6 +33,11 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     ON orchestration_v2_projection_subagents(thread_id, run_id) WHERE run_id IS NOT NULL`;
     // A machine that goes back to an older release gets this one again; the next start here drops it.
     yield* sql`DROP INDEX IF EXISTS aiva_subagents_thread_run_idx`;
+    // P61: what T3 may have left open is looked up twice for each message, and asks for the provider threads of
+    // the tasks a provider started itself: few, but it read every task's row to find them.
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_native_thread_idx
+    ON orchestration_v2_projection_subagents(thread_id, provider_thread_id)
+    WHERE origin = 'provider_native' AND provider_thread_id IS NOT NULL`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_unfinished_idx
     ON orchestration_v2_projection_subagents(child_thread_id)
     WHERE json_valid(payload_json) AND json_extract(payload_json, '$.result') IS NULL`;

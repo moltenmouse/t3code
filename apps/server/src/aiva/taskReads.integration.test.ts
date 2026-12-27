@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { afterAll, assert, beforeAll, it } from "@effect/vitest";
 import {
   CommandId,
@@ -17,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { ensureReadIndexes } from "./readIndexes.ts";
@@ -38,7 +40,10 @@ afterAll(() => {
 });
 
 const database = SqlitePersistence.layerMemory;
-const layer = layerReportQueue(database).pipe(Layer.provideMerge(database));
+const layerProjections = ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest));
+const layer = Layer.merge(layerReportQueue(database), layerProjections).pipe(
+  Layer.provideMerge(database),
+);
 
 /** The plans of the reads of tasks and provider threads that `effect` makes. */
 const plansOf = Effect.fnUntraced(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
@@ -106,6 +111,20 @@ it.layer(layer, { excludeTestServices: true })("the tasks of a session", (it) =>
         }),
       );
       assert.deepEqual(wholeSession(changed.plans), []);
+      // What T3 may have left open, looked up twice for each message.
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const open = yield* plansOf(projections.getRuntimeRecoveryProjection(world.parent));
+      assert.deepEqual(wholeSession(open.plans), []);
+      assert.include(
+        open.plans.join("\n"),
+        "COVERING INDEX aiva_subagents_native_thread_idx (thread_id=? AND provider_thread_id>?)",
+      );
+      // The session list finds background work through T3's index of it, not through every provider thread.
+      const list = yield* plansOf(projections.listActiveShellIndex());
+      assert.include(
+        list.plans.join("\n"),
+        "provider_thread USING INDEX orchestration_v2_projection_provider_threads_pending_tasks_idx",
+      );
       // P51's own read still finds a run's tasks by the run.
       const settling = yield* plansOf(
         threads.getThreadRecords(world.parent, ["subagents"], { subagentRunIds: [first.id] }),
