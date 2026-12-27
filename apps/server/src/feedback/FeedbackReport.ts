@@ -130,6 +130,7 @@ export const FEEDBACK_CLI_CLIENT_LABEL = "t3 feedback cli";
 /** Listed `t3` command paths a report may name. A CLI test keeps this in step with binCli. */
 export const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3",
+  "t3 aiva-images",
   "t3 help",
   "t3 serve",
   "t3 app",
