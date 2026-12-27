@@ -1,15 +1,21 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off -- the tools work on files and a database outside the Effect runtime.
 // P56 (AIV-1002): the two clean-ups, on a database t3's own migrations made and records shaped as Claude's.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { afterEach, assert, it, vi } from "@effect/vitest";
+import { assert, it, vi } from "@effect/vitest";
 import { readToolOutputImage, toolOutputImageBlocks } from "@t3tools/shared/toolOutput";
+import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as TestConsole from "effect/testing/TestConsole";
+import { Command } from "effect/cli";
 
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import { layerFromPath } from "../persistence/Sqlite.ts";
@@ -19,6 +25,7 @@ import {
   REMOVED_IMAGE_NOTE,
 } from "./claudeRecordCleanup.ts";
 import { cleanUpImages, type ImageCleanupInput } from "./imageCleanup.ts";
+import { imagesCommand } from "./imagesCommand.ts";
 
 let root: string;
 let dbPath: string;
@@ -37,13 +44,16 @@ const test = (name: string, body: () => void | Promise<void>) =>
       );
       db = new NodeSqlite.DatabaseSync(dbPath, { timeout: 5_000 });
       yield* Effect.promise(async () => body());
-    }),
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          vi.useRealTimers();
+          db.close();
+          NodeFS.rmSync(root, { recursive: true, force: true });
+        }),
+      ),
+    ),
   );
-afterEach(() => {
-  vi.useRealTimers();
-  db.close();
-  NodeFS.rmSync(root, { recursive: true, force: true });
-});
 
 const picture = (seed: number) => Buffer.alloc(40_000, seed);
 const image = (bytes: Buffer) => ({
@@ -141,15 +151,13 @@ test("carries on where it was stopped", async () => {
   addThread("thread:a");
   for (let i = 1; i <= 250; i += 1) addItem("thread:a", `i${i}`, [image(Buffer.alloc(3_000, i))]);
   const stop = new AbortController();
-  await cleanUp({
+  const first = await cleanUp({
     signal: stop.signal,
     onProgress: (report) => {
       if (report.withImages === 120) stop.abort();
     },
-  }).then(
-    () => assert.fail("it was not stopped"),
-    () => undefined,
-  );
+  });
+  assert.include(first, { withImages: 120, stopped: true });
   assert.lengthOf(NodeFS.readdirSync(attachmentsDir), 120);
   assert.include(await cleanUp(), { withImages: 130, files: 130 });
   for (const i of [1, 120, 121, 250]) assert.deepEqual(served(`i${i}`), Buffer.alloc(3_000, i));
@@ -188,6 +196,62 @@ test("stops before the disk is full, with every record whole", async () => {
   const report = await cleanUp({ keepFreeBytes: Number.MAX_SAFE_INTEGER });
   assert.include(report, { withImages: 0, diskFull: true });
   assert.equal(everyPayload(), before);
+});
+
+/** Work that takes a while, with no pause for anything else. */
+const slow = () => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+
+test("counts a record that doesn't parse, and carries on past it", async () => {
+  addThread("thread:a");
+  addItem("thread:a", "before", [image(picture(1))]);
+  addItem("thread:a", "broken", [image(picture(2))]);
+  addItem("thread:a", "after", [image(picture(3))]);
+  db.exec(`UPDATE orchestration_v2_projection_turn_items
+    SET payload_json = substr(payload_json, 1, 40000) WHERE turn_item_id = 'broken'`);
+  const broken = payload("broken");
+  assert.include(await cleanUp({ apply: false }), { withImages: 2, unreadable: 1 });
+  assert.include(await cleanUp(), { withImages: 2, unreadable: 1 });
+  assert.equal(payload("broken"), broken);
+  assert.deepEqual(served("after"), picture(3));
+});
+
+test("checks a file t3 already wrote, and has it on the disk before the record lets go", async () => {
+  seedRecords();
+  const copies = { a1: payload("a1"), a2: payload("a2") };
+  await cleanUp();
+  const restore = db.prepare(
+    "UPDATE orchestration_v2_projection_turn_items SET payload_json = ? WHERE turn_item_id = ?",
+  );
+  const [damaged, whole] = NodeFS.readdirSync(attachmentsDir)
+    .map((name) => NodePath.join(attachmentsDir, name))
+    .toSorted((a) => (a.includes("thread-a") ? -1 : 1));
+  NodeFS.writeFileSync(damaged!, Buffer.alloc(40_000));
+  restore.run(copies.a1, "a1");
+  await cleanUp();
+  assert.deepEqual(served("a1"), picture(1));
+  assert.deepEqual(NodeFS.readFileSync(whole!), picture(1));
+
+  // The same again with the file whole: it's flushed all the same, and its folder.
+  const handle = await NodeFSP.open(damaged!);
+  const sync = vi.spyOn(Object.getPrototypeOf(handle) as typeof handle, "sync");
+  await handle.close();
+  const { ino } = NodeFS.statSync(damaged!);
+  restore.run(copies.a2, "a2");
+  await cleanUp();
+  assert.equal(sync.mock.calls.length, 2);
+  sync.mockRestore();
+  assert.equal(NodeFS.statSync(damaged!).ino, ino);
+});
+
+test("a report stops when asked, too", async () => {
+  addThread("thread:a");
+  for (let i = 1; i <= 50; i += 1) addItem("thread:a", `i${i}`, [image(picture(i))]);
+  const stop = new AbortController();
+  // Only a pause in the work lets this in, as it would a signal.
+  setImmediate(() => stop.abort());
+  const report = await cleanUp({ apply: false, signal: stop.signal, onProgress: slow });
+  assert.isTrue(report.stopped);
+  assert.isBelow(report.withImages, 50);
 });
 
 const LONG_AGO = "2026-01-01T00:00:00.000Z";
@@ -270,14 +334,14 @@ const cleanRecords = (options: Partial<ClaudeCleanupInput> = {}) =>
   });
 const text = (path: string) => NodeFS.readFileSync(path, "utf8");
 
-test("swaps the tools' pictures in a still session's records for a note", () => {
+test("swaps the tools' pictures in a still session's records for a note", async () => {
   const path = addSession("still");
   const subagent = addRecord("still/subagents/agent-1.jsonl");
   const original = text(path);
 
-  const planned = cleanRecords({ apply: false });
+  const planned = await cleanRecords({ apply: false });
   assert.equal(text(path), original);
-  assert.deepEqual(cleanRecords(), planned);
+  assert.deepEqual(await cleanRecords(), planned);
   assert.include(planned, { files: 2, withImages: 2, images: 4 });
   assert.equal(planned.bytesSaved, 2 * (original.length - text(path).length));
 
@@ -316,10 +380,10 @@ test("swaps the tools' pictures in a still session's records for a note", () => 
   assert.equal(text(subagent), text(path));
   assert.equal(NodeFS.statSync(path).mtime.toISOString(), LONG_AGO);
   assert.lengthOf(NodeFS.readdirSync(NodePath.dirname(path)), 2);
-  assert.include(cleanRecords(), { withImages: 0, images: 0 });
+  assert.include(await cleanRecords(), { withImages: 0, images: 0 });
 });
 
-test("leaves a session at work, used lately, or not t3's", () => {
+test("leaves a session at work, used lately, or not t3's", async () => {
   const now = "2026-12-20T12:00:00.000Z";
   vi.setSystemTime(new Date(now));
   const kept = [
@@ -331,7 +395,7 @@ test("leaves a session at work, used lately, or not t3's", () => {
     addRecord("someone-elses.jsonl"),
   ];
   const before = kept.map(text);
-  const report = cleanRecords();
+  const report = await cleanRecords();
   assert.deepEqual(kept.map(text), before);
   assert.include(report, { files: 6, withImages: 0 });
   assert.equal(report.left["at work"].files, 3);
@@ -339,13 +403,100 @@ test("leaves a session at work, used lately, or not t3's", () => {
   assert.equal(report.left["not t3's"].files, 1);
 });
 
-test("keeps an unfinished last line and lines longer than a read as they are", () => {
+test("keeps an unfinished last line and lines longer than a read as they are", async () => {
   const long = line({ type: "assistant", message: { content: "y".repeat(20 * 1024 * 1024) } });
   addSession("long");
   const path = addRecord("long.jsonl", LONG_AGO, `${long}${line(record[2])}{"type":"us`);
-  assert.include(cleanRecords(), { withImages: 1, images: 1 });
+  assert.include(await cleanRecords(), { withImages: 1, images: 1 });
   const after = text(path);
   assert.isTrue(after.startsWith(long));
   assert.isTrue(after.endsWith('}\n{"type":"us'));
   assert.include(after, REMOVED_IMAGE_NOTE);
 });
+
+test("carries on past sessions deleted while it runs", async () => {
+  const paths = ["one", "two", "three"].map((native) => addSession(native));
+  let first = true;
+  const report = await cleanRecords({
+    onProgress: () => {
+      if (first)
+        for (const path of paths) if (!text(path).includes(REMOVED_IMAGE_NOTE)) NodeFS.rmSync(path);
+      first = false;
+    },
+  });
+  assert.include(report, { files: 1, withImages: 1, goneMeanwhile: 2 });
+
+  // Deleted between being read and being swapped, which is when the disk space is asked for.
+  const path = addSession("four");
+  const late = await cleanUpClaudeRecords({
+    dbPath,
+    homes: [NodePath.join(root, "claude")],
+    idleDays: 7,
+    apply: true,
+    get keepFreeBytes() {
+      NodeFS.rmSync(path, { force: true });
+      return 0;
+    },
+  });
+  assert.include(late, { withImages: 0, goneMeanwhile: 1 });
+  assert.lengthOf(NodeFS.readdirSync(NodePath.dirname(path)), 1);
+});
+
+test("stops between Claude's records when asked, and clears what a killed run left", async () => {
+  const paths = Array.from({ length: 30 }, (_, i) => addSession(`s${i}`));
+  const ended = NodeChildProcess.spawnSync(process.execPath, ["-e", ""]).pid;
+  const leftover = `${paths[0]}.aiva-images.${ended}.part`;
+  const inUse = `${paths[0]}.aiva-images.${process.ppid}.part`;
+  for (const part of [leftover, inUse]) NodeFS.writeFileSync(part, "{}");
+  await cleanRecords({ apply: false });
+  assert.isTrue(NodeFS.existsSync(leftover));
+
+  const stop = new AbortController();
+  setImmediate(() => stop.abort());
+  const report = await cleanRecords({ signal: stop.signal, onProgress: slow });
+  assert.isTrue(report.stopped);
+  const done = () => paths.filter((path) => text(path).includes(REMOVED_IMAGE_NOTE)).length;
+  assert.equal(done(), report.withImages);
+  assert.isBelow(report.withImages, 30);
+
+  assert.include(await cleanRecords(), { withImages: 30 - report.withImages });
+  assert.equal(done(), 30);
+  assert.isFalse(NodeFS.existsSync(leftover));
+  assert.isTrue(NodeFS.existsSync(inUse));
+});
+
+it.effect("the command refuses a folder without a database, and names what it works on", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.makeTempDirectoryScoped({ prefix: "aiva-images-command-" });
+    const run = (...args: ReadonlyArray<string>) =>
+      Command.runWith(imagesCommand, { version: "0" })(["--base-dir", base, ...args]);
+    const file = NodePath.join(base, "userdata", "statev2.sqlite");
+    for (const args of [[], ["--apply"], ["--claude-records", "--apply"]]) {
+      const error = yield* Effect.flip(run(...args));
+      assert.include(String((error as Error).message), file);
+    }
+    assert.deepEqual(NodeFS.readdirSync(base), []);
+
+    NodeFS.mkdirSync(NodePath.dirname(file));
+    yield* Effect.void.pipe(
+      Effect.provide(layerFromPath(file).pipe(Layer.provide(NodeServices.layer))),
+    );
+    const claude = NodePath.join(base, "claude");
+    NodeFS.mkdirSync(NodePath.join(claude, "projects"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(base, "userdata", "settings.json"),
+      JSON.stringify({
+        providerInstances: { claudeAgent: { driver: "claudeAgent", config: { homePath: claude } } },
+      }),
+    );
+    for (const args of [[], ["--apply"], ["--claude-records"], ["--claude-records", "--apply"]]) {
+      const before = (yield* TestConsole.logLines).length;
+      yield* run(...args);
+      const said = (yield* TestConsole.logLines).slice(before).join("\n");
+      assert.include(said, `T3's database: ${file}`);
+      if (args[0] === "--claude-records")
+        assert.include(said, NodeFS.realpathSync(NodePath.join(claude, "projects")));
+    }
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(NetService.layer, NodeServices.layer))),
+);

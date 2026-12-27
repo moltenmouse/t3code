@@ -33,10 +33,14 @@ export interface ImageCleanupReport {
   changedMeanwhile: number;
   /** Records of deleted threads, which t3 removes itself. */
   deletedThreads: number;
+  /** Records that don't parse: left as they are. */
+  unreadable: number;
   /** Longest a write held the database, in ms. */
   longestWriteMs: number;
   /** Set when it ended early for want of disk space. */
   diskFull?: true;
+  /** Set when it was asked to stop. */
+  stopped?: true;
 }
 
 export interface ImageCleanupInput {
@@ -55,6 +59,25 @@ export const freeBytes = (dir: string) => {
   return stat.bavail * stat.bsize;
 };
 
+/** Lets signals in every so often: this work never waits by itself. */
+export function breather() {
+  let next = performance.now() + 100;
+  return async () => {
+    if (performance.now() < next) return;
+    await new Promise((resolve) => setImmediate(resolve));
+    next = performance.now() + 100;
+  };
+}
+
+function parseItem(payload: string): OrchestrationV2TurnItem | null {
+  try {
+    const item: unknown = JSON.parse(payload);
+    return typeof item === "object" && item !== null ? (item as OrchestrationV2TurnItem) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function cleanUpImages(input: ImageCleanupInput): Promise<ImageCleanupReport> {
   const db = new NodeSqlite.DatabaseSync(input.dbPath, {
     readOnly: !input.apply,
@@ -70,6 +93,7 @@ export async function cleanUpImages(input: ImageCleanupInput): Promise<ImageClea
     fileBytes: 0,
     changedMeanwhile: 0,
     deletedThreads: 0,
+    unreadable: 0,
     longestWriteMs: 0,
   };
   try {
@@ -97,6 +121,7 @@ export async function cleanUpImages(input: ImageCleanupInput): Promise<ImageClea
         `)
       : null;
     const seen = new Map<string, Set<string>>();
+    const breathe = breather();
     let after = 0;
     for (;;) {
       const rows = page.all(after, SMALL_RECORD_BYTES, ROWS_PER_READ) as Array<{
@@ -106,6 +131,11 @@ export async function cleanUpImages(input: ImageCleanupInput): Promise<ImageClea
       }>;
       if (rows.length === 0) return report;
       for (const { row, thread, deleted } of rows) {
+        await breathe();
+        if (input.signal?.aborted) {
+          report.stopped = true;
+          return report;
+        }
         after = row;
         report.records += 1;
         if (deleted === 1) {
@@ -114,7 +144,11 @@ export async function cleanUpImages(input: ImageCleanupInput): Promise<ImageClea
         }
         const payload = (read.get(row) as { payload: string } | undefined)?.payload;
         if (payload === undefined || !MOVABLE_IMAGE.test(payload)) continue;
-        const item = JSON.parse(payload) as OrchestrationV2TurnItem;
+        const item = parseItem(payload);
+        if (item === null) {
+          report.unreadable += 1;
+          continue;
+        }
         if (item.type !== "dynamic_tool") continue;
         const stripped = stripUnservedToolOutputImageBytes(item) as typeof item;
         const output = await moveImages(thread, stripped.output, async (image) => {
@@ -150,7 +184,6 @@ export async function cleanUpImages(input: ImageCleanupInput): Promise<ImageClea
         report.bytesBefore += Buffer.byteLength(payload);
         report.bytesAfter += Buffer.byteLength(next);
         input.onProgress?.(report);
-        input.signal?.throwIfAborted();
       }
     }
   } finally {

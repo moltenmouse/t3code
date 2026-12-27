@@ -13,7 +13,7 @@ import { Command, Flag, GlobalFlag } from "effect/cli";
 import packageJson from "../../package.json" with { type: "json" };
 import { projectLocationFlags, resolveCliAuthConfig } from "../cli/config.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import { cleanUpClaudeRecords } from "./claudeRecordCleanup.ts";
+import { claudeProjectFolders, cleanUpClaudeRecords } from "./claudeRecordCleanup.ts";
 import { cleanUpImages, freeBytes } from "./imageCleanup.ts";
 import { agentHomes } from "./purge.ts";
 
@@ -25,6 +25,27 @@ class OlderServerRunningError extends Schema.TaggedError<OlderServerRunningError
     return `The running server is ${this.running}, not ${this.needed}: it may not know pictures kept as files. Restart it on this version first.`;
   }
 }
+
+class NoDatabaseError extends Schema.TaggedError<NoDatabaseError>()("NoDatabaseError", {
+  path: Schema.String,
+}) {
+  override get message(): string {
+    return `There is no T3 database at ${this.path}. Name T3's folder with --base-dir.`;
+  }
+}
+
+/** Runs a clean-up that Ctrl+C or SIGTERM stops between two records, so that it still reports. */
+const stoppable = <Report>(run: (signal: AbortSignal) => Promise<Report>) =>
+  Effect.acquireUseRelease(
+    Effect.sync(() => {
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      process.on("SIGINT", stop).on("SIGTERM", stop);
+      return { stop, signal: controller.signal };
+    }),
+    ({ signal }) => Effect.promise(() => run(signal)),
+    ({ stop }) => Effect.sync(() => process.off("SIGINT", stop).off("SIGTERM", stop)),
+  );
 
 const gb = (bytes: number) => `${(bytes / 1e9).toFixed(2)} GB`;
 
@@ -74,6 +95,7 @@ export const imagesCommand = Command.make("aiva-images", {
     "Move the pictures in old tool records out of T3's database into files. Safe while T3 runs, and to stop and run again.",
   ),
   Command.withHandler((flags) =>
+    // Uninterruptible: the signal that would end the command is the one that stops the clean-up.
     Effect.gen(function* () {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         prepareDirectories: false,
@@ -83,12 +105,17 @@ export const imagesCommand = Command.make("aiva-images", {
         apply: flags.apply,
         keepFreeBytes: flags.keepFreeGb * 1e9,
       };
-      const ending = (diskFull: boolean) =>
-        diskFull
-          ? "Stopped: the disk is nearly full. Free some space and run it again to carry on."
-          : flags.apply
-            ? "Done."
-            : "Nothing was changed. Run it with --apply to do it.";
+      if (!NodeFS.existsSync(config.dbPath))
+        return yield* new NoDatabaseError({ path: config.dbPath });
+      yield* Console.log(`T3's database: ${config.dbPath}`);
+      const ending = (report: { readonly diskFull?: true; readonly stopped?: true }) =>
+        report.stopped
+          ? "Stopped when asked. Run it again to carry on."
+          : report.diskFull
+            ? "Stopped: the disk is nearly full. Free some space and run it again to carry on."
+            : flags.apply
+              ? "Done."
+              : "Nothing was changed. Run it with --apply to do it.";
 
       if (flags.claudeRecords) {
         const homes = agentHomes(
@@ -96,7 +123,9 @@ export const imagesCommand = Command.make("aiva-images", {
           process.env,
           yield* HostProcess.HomeDirectory,
         );
-        const report = yield* Effect.promise(async (signal) =>
+        const folders = claudeProjectFolders(homes);
+        yield* Console.log(`Claude's records: ${folders.join(", ") || "none found"}`);
+        const report = yield* stoppable((signal) =>
           cleanUpClaudeRecords({
             ...common,
             homes,
@@ -113,7 +142,9 @@ export const imagesCommand = Command.make("aiva-images", {
         );
         for (const [why, { files, bytes }] of Object.entries(report.left))
           if (files > 0) yield* Console.log(`Left alone, ${why}: ${files} files, ${gb(bytes)}.`);
-        yield* Console.log(ending(report.diskFull === true));
+        if (report.goneMeanwhile > 0)
+          yield* Console.log(`Gone meanwhile: ${report.goneMeanwhile} files.`);
+        yield* Console.log(ending(report));
         return;
       }
 
@@ -130,7 +161,7 @@ export const imagesCommand = Command.make("aiva-images", {
           running: server.value.serverVersion ?? "older",
           needed: packageJson.version,
         });
-      const report = yield* Effect.promise((signal) =>
+      const report = yield* stoppable((signal) =>
         cleanUpImages({
           ...common,
           attachmentsDir: config.attachmentsDir,
@@ -153,11 +184,13 @@ export const imagesCommand = Command.make("aiva-images", {
         yield* Console.log(
           `Changed meanwhile: ${report.changedMeanwhile} records, for another run.`,
         );
+      if (report.unreadable > 0)
+        yield* Console.log(`Left alone, can't be read: ${report.unreadable} records.`);
       if (flags.apply)
         yield* Console.log(`Longest single write: ${report.longestWriteMs.toFixed(0)} ms.`);
       yield* Console.log(
-        `${ending(report.diskFull === true)} The database file keeps its size; T3 fills the freed space with new records.`,
+        `${ending(report)} The database file keeps its size; T3 fills the freed space with new records.`,
       );
-    }),
+    }).pipe(Effect.uninterruptible),
   ),
 );

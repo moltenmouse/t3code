@@ -8,7 +8,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
-import { freeBytes } from "./imageCleanup.ts";
+import { isProcessAlive } from "../serverRuntimeState.ts";
+import { breather, freeBytes } from "./imageCleanup.ts";
 
 export const REMOVED_IMAGE_NOTE =
   "[Picture removed to save space. Open the file or take the screenshot again to see it.]";
@@ -152,12 +153,16 @@ export interface ClaudeCleanupReport {
   withImages: number;
   images: number;
   bytesSaved: number;
+  /** Files deleted between being listed and being read or swapped. */
+  goneMeanwhile: number;
   /** Files left alone, by why. */
   left: Record<
     Exclude<SessionState, "still"> | "changed meanwhile",
     { files: number; bytes: number }
   >;
   diskFull?: true;
+  /** Set when it was asked to stop. */
+  stopped?: true;
 }
 
 export interface ClaudeCleanupInput {
@@ -171,27 +176,48 @@ export interface ClaudeCleanupInput {
   readonly signal?: AbortSignal;
 }
 
-/** Each session's record, and its sub-agents' (`<session>/subagents/*.jsonl`). */
-function* recordFiles(homes: ReadonlyArray<string>) {
-  const projects = new Set<string>();
-  for (const home of homes) {
-    try {
-      projects.add(NodeFS.realpathSync(NodePath.join(home, "projects")));
-    } catch {
-      // No Claude Code there.
-    }
-  }
-  for (const root of projects) {
-    for (const file of NodeFS.readdirSync(root, { recursive: true, withFileTypes: true })) {
-      if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
-      const path = NodePath.join(file.parentPath, file.name);
-      const [, session] = NodePath.relative(root, path).split(NodePath.sep);
-      if (session !== undefined) yield { path, session: session.replace(/\.jsonl$/, "") };
-    }
+const isMissing = (error: unknown) =>
+  error instanceof Error && "code" in error && error.code === "ENOENT";
+
+/** What `read` gives, or null when its file or folder has gone since it was listed. */
+function unlessGone<A>(read: () => A): A | null {
+  try {
+    return read();
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
   }
 }
 
-export function cleanUpClaudeRecords(input: ClaudeCleanupInput): ClaudeCleanupReport {
+/** The `projects` folders of Claude Code's homes, each once. */
+export const claudeProjectFolders = (homes: ReadonlyArray<string>) => [
+  ...new Set(
+    homes.flatMap((home) => {
+      const folder = unlessGone(() => NodeFS.realpathSync(NodePath.join(home, "projects")));
+      return folder === null ? [] : [folder];
+    }),
+  ),
+];
+
+/** Every file in a folder and those below it. */
+function* filesBelow(folder: string): Generator<string> {
+  for (const entry of unlessGone(() => NodeFS.readdirSync(folder, { withFileTypes: true })) ?? []) {
+    const path = NodePath.join(folder, entry.name);
+    if (entry.isDirectory()) yield* filesBelow(path);
+    else if (entry.isFile()) yield path;
+  }
+}
+
+/** A rewritten record on its way, named after the process writing it. */
+const partOf = (path: string) => `${path}.aiva-images.${process.pid}.part`;
+const leftByEndedRun = (path: string) => {
+  const pid = /\.jsonl\.aiva-images\.(\d+)\.part$/.exec(path)?.[1];
+  return pid !== undefined && !isProcessAlive(Number(pid));
+};
+
+export async function cleanUpClaudeRecords(
+  input: ClaudeCleanupInput,
+): Promise<ClaudeCleanupReport> {
   const db = new NodeSqlite.DatabaseSync(input.dbPath, { readOnly: true, timeout: 5_000 });
   const none = () => ({ files: 0, bytes: 0 });
   const report: ClaudeCleanupReport = {
@@ -200,6 +226,7 @@ export function cleanUpClaudeRecords(input: ClaudeCleanupInput): ClaudeCleanupRe
     withImages: 0,
     images: 0,
     bytesSaved: 0,
+    goneMeanwhile: 0,
     left: {
       "at work": none(),
       "used lately": none(),
@@ -210,47 +237,67 @@ export function cleanUpClaudeRecords(input: ClaudeCleanupInput): ClaudeCleanupRe
   try {
     const idleSince = Date.now() - input.idleDays * DAY_MS;
     const stateOf = readSessionStates(db, idleSince);
-    for (const { path, session } of recordFiles(input.homes)) {
-      input.signal?.throwIfAborted();
-      const from = NodeFS.openSync(path, "r");
-      try {
-        const before = NodeFS.fstatSync(from);
-        report.files += 1;
-        report.bytes += before.size;
-        const leave = (why: keyof ClaudeCleanupReport["left"]) => {
-          report.left[why].files += 1;
-          report.left[why].bytes += before.size;
-        };
-        const known = stateOf(session);
-        // Written since, by a Claude t3 may not know of.
-        const state = known === "still" && before.mtimeMs > idleSince ? "used lately" : known;
-        if (state !== "still") {
-          leave(state);
+    const breathe = breather();
+    for (const root of claudeProjectFolders(input.homes)) {
+      for (const path of filesBelow(root)) {
+        await breathe();
+        if (input.signal?.aborted) {
+          report.stopped = true;
+          return report;
+        }
+        if (input.apply && leftByEndedRun(path)) NodeFS.rmSync(path, { force: true });
+        // `<project>/<session>.jsonl`, and its sub-agents' `<project>/<session>/subagents/*.jsonl`.
+        const [, session] = NodePath.relative(root, path).split(NodePath.sep);
+        if (session === undefined || !path.endsWith(".jsonl")) continue;
+        const from = unlessGone(() => NodeFS.openSync(path, "r"));
+        if (from === null) {
+          report.goneMeanwhile += 1;
           continue;
         }
-        const found = rewrite(from, before.size, null);
-        if (found.images === 0) continue;
-        if (input.apply) {
-          if (freeBytes(NodePath.dirname(path)) - found.written < input.keepFreeBytes) {
-            report.diskFull = true;
-            return report;
-          }
-          if (
-            !swap(path, from, before, () => readSessionStates(db, idleSince)(session) === "still")
-          ) {
-            leave("changed meanwhile");
-            continue;
-          }
+        try {
+          cleanUpRecord(path, session.replace(/\.jsonl$/, ""), from);
+        } finally {
+          NodeFS.closeSync(from);
         }
-        report.withImages += 1;
-        report.images += found.images;
-        report.bytesSaved += before.size - found.written;
+        if (report.diskFull) return report;
         input.onProgress?.(report);
-      } finally {
-        NodeFS.closeSync(from);
       }
     }
     return report;
+
+    function cleanUpRecord(path: string, session: string, from: number): void {
+      const before = NodeFS.fstatSync(from);
+      report.files += 1;
+      report.bytes += before.size;
+      const leave = (why: keyof ClaudeCleanupReport["left"]) => {
+        report.left[why].files += 1;
+        report.left[why].bytes += before.size;
+      };
+      const known = stateOf(session);
+      // Written since, by a Claude t3 may not know of.
+      const state = known === "still" && before.mtimeMs > idleSince ? "used lately" : known;
+      if (state !== "still") return leave(state);
+      const found = rewrite(from, before.size, null);
+      if (found.images === 0) return;
+      if (input.apply) {
+        const free = unlessGone(() => freeBytes(NodePath.dirname(path)));
+        if (free !== null && free - found.written < input.keepFreeBytes) {
+          report.diskFull = true;
+          return;
+        }
+        const swapped = unlessGone(() =>
+          swap(path, from, before, () => readSessionStates(db, idleSince)(session) === "still"),
+        );
+        if (swapped === null) {
+          report.goneMeanwhile += 1;
+          return;
+        }
+        if (!swapped) return leave("changed meanwhile");
+      }
+      report.withImages += 1;
+      report.images += found.images;
+      report.bytesSaved += before.size - found.written;
+    }
   } finally {
     db.close();
   }
@@ -258,7 +305,7 @@ export function cleanUpClaudeRecords(input: ClaudeCleanupInput): ClaudeCleanupRe
 
 /** Puts the rewritten record in place, unless its session has moved on since. */
 function swap(path: string, from: number, before: NodeFS.Stats, still: () => boolean): boolean {
-  const part = `${path}.aiva-images.part`;
+  const part = partOf(path);
   const to = NodeFS.openSync(part, "w", before.mode);
   try {
     rewrite(from, before.size, to);
