@@ -110,6 +110,7 @@ import type * as Statement from "effect/sql/Statement";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+import { threadStoredImageIds } from "../aiva/storedImages.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
@@ -7218,7 +7219,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND item.type = 'dynamic_tool'
         AND (item.payload_json LIKE '%htmlRender%'
           OR item.payload_json LIKE ${`%${MCP_APP_OUTPUT_KEY}%`}
-          OR item.payload_json LIKE '%preview_recording_stop%')
+          OR item.payload_json LIKE '%preview_recording_stop%'
+          OR item.payload_json LIKE '%"storedImageId"%')
         AND ${runOrdinalBetween("item.run_id", from, through)}
     `,
         sql<{ id: string }>`
@@ -7231,18 +7233,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND ${runOrdinalBetween("item.run_id", from, through)}
     `,
       ]);
+      const items = renders.map((row) => {
+        const item = parseEncodedPayload(row.payload_json);
+        return {
+          toolName: typeof item.toolName === "string" ? item.toolName : null,
+          output: item.output,
+        };
+      });
       return [
         ...messages.map((row) => row.id),
         ...answerFiles.map((row) => row.id),
-        ...threadHtmlRenderAttachmentIds(
+        ...threadHtmlRenderAttachmentIds(threadId, items),
+        ...threadStoredImageIds(
           threadId,
-          renders.map((row) => {
-            const item = parseEncodedPayload(row.payload_json);
-            return {
-              toolName: typeof item.toolName === "string" ? item.toolName : null,
-              output: item.output,
-            };
-          }),
+          items.map((item) => item.output),
         ),
       ];
     });
