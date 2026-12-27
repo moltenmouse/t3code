@@ -3009,6 +3009,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
+      // AIV-1006: a message for a disabled agent waits alone; the queue goes on without it.
+      if (
+        instanceDisabled &&
+        !worktreeMissing &&
+        !providerFailed &&
+        options?.queuedRunId === undefined &&
+        aivaReleasesQueueHolds()
+      ) {
+        const now = yield* DateTime.now;
+        const waiting: Array<OrchestrationV2Run> = [];
+        for (const run of projection.runs) {
+          if (run.status !== "queued" || run.queueHeld === true) continue;
+          const { instanceId } = yield* aivaQueuedRunSelection(projection, run);
+          if (instanceDisabledForProject(settings, projection.thread.projectId, instanceId))
+            waiting.push(run);
+        }
+        yield* writeSystemEvents(
+          waiting.map((run) => ({
+            type: "run.updated" as const,
+            threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, queueHeld: true },
+          })),
+        );
+        return "passed-over" as const;
+      }
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // aiva P27: nothing waits behind a failed worktree setup; the next message retries it.
         if (
@@ -3837,7 +3865,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
     startNextQueuedRunOnce(...args).pipe(
       Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
+        wakeLeftUnheld === true
+          ? startNextQueuedRunOnce(args[0])
+          : wakeLeftUnheld === "passed-over"
+            ? startNextQueuedRunOnce(...args)
+            : Effect.void,
       ),
     );
 
@@ -4016,12 +4048,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (latest?.status !== "completed")
       held = held.filter((run) => options?.only?.includes(run.id) !== false);
     const stopped = yield* aivaHeldByStop(threadId, projection.runs, held);
-    // One for another account that is out of usage stays: the released queue would stop at it.
+    // One for another account that is out of usage stays: the released queue would stop at it. So does one for a
+    // disabled agent (AIV-1006), which can't start.
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
     const released: Array<OrchestrationV2Run> = [];
     for (const run of held) {
       if (stopped.has(run.id)) continue;
       const { instanceId } = yield* aivaQueuedRunSelection(projection, run);
-      if (!usageLimitHoldsQueue(projection, instanceId, now)) released.push(run);
+      if (
+        !usageLimitHoldsQueue(projection, instanceId, now) &&
+        !instanceDisabledForProject(settings, projection.thread.projectId, instanceId)
+      )
+        released.push(run);
     }
     if (released.length === 0) return;
     yield* Effect.logInfo("Releasing a held queue nobody can resume", {
@@ -4080,6 +4118,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .map((run) => run.id);
     if (only.length === 0) return;
     yield* aivaReleaseHolds(threadId, { unlessContinuing: true, only });
+    const still = yield* projectionStore.getHeldQueuedRuns(threadId);
+    if (still.length < held.length) yield* startNextQueuedRun(threadId);
+  });
+
+  /**
+   * AIV-1006: a new report starts at once on an idle session. As t3 starts, or before it has dealt with the end of
+   * the last turn, a person's messages may still be held there; they go first, by the rules after a good turn.
+   */
+  const aivaPersonBeforeReport = Effect.fn("Orchestrator.aivaPersonBeforeReport")(function* (
+    threadId: ThreadId,
+  ) {
+    if (!aivaReportsJoin()) return;
+    const held = yield* projectionStore.getHeldQueuedRuns(threadId);
+    if (held.length === 0) return;
+    // What the last turn left unread was sent before those, and is queued again only as its end is dealt with.
+    const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+      turnItemTypes: ["user_message"],
+      turnItemStatuses: ["pending"],
+    });
+    if (
+      turnItems.some(
+        (item) =>
+          item.type === "user_message" &&
+          (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer"),
+      )
+    )
+      return;
+    yield* aivaReleaseHolds(threadId, { unlessContinuing: true, only: [] });
     const still = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (still.length < held.length) yield* startNextQueuedRun(threadId);
   });
@@ -18787,6 +18853,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
+
+    if (command.type === "message.dispatch" && command.delegatedCompletion !== undefined)
+      yield* aivaPersonBeforeReport(command.threadId).pipe(mapDispatchError(command));
 
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;

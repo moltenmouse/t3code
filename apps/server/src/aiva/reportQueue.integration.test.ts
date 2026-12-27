@@ -597,6 +597,71 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
         }),
     );
 
+    it.effect.each(["dealt with", "left something unread", "stopped"] as const)(
+      "takes a person's held message before a result that finds it idle, once the last turn is dealt with (%s)",
+      (last) =>
+        Effect.gen(function* () {
+          const world = yield* working(`idle-${last.replaceAll(" ", "-")}`, ["ann"]);
+          const anns = yield* world.send(world.children[0]!.threadId, "parent", "Take your time.");
+          yield* world.play(anns, "running");
+          yield* world.play(world.turn, "completed", "Asked Ann.");
+          const turn = yield* world.send(world.parent, "person", "Go on.");
+          yield* world.play(turn, "running");
+          if (last === "left something unread") yield* world.steer(turn, "person", "And this.");
+          const person = yield* world.send(world.parent, "person", "Hello.", "queue_after_active");
+          if (last === "stopped") {
+            yield* world.stopped(turn);
+            yield* world.play(turn, "failed", undefined, "provider");
+          } else {
+            yield* world.play(turn, "completed", "Went on.");
+            assert.equal((yield* world.nextStarted(turn)).id, person.id);
+            // t3 goes down as that turn starts, and Ann is done before it takes up the queue again.
+            yield* world.recover;
+            if (last === "left something unread") yield* world.unread(turn, "And this.");
+          }
+          const personsRun = world
+            .read(world.parent)
+            .pipe(Effect.map(({ runs }) => runs.find((run) => run.id === person.id)!));
+          assert.isTrue((yield* personsRun).queueHeld);
+          yield* world.play(anns, "completed", "Ann is done.");
+          const first = yield* world.nextStarted(turn);
+          if (last === "dealt with") {
+            assert.equal(first.id, person.id);
+            yield* reported(world, "Ann is done.");
+          } else {
+            assert.include(yield* textOf(world, first), "Ann is done.");
+            assert.isTrue((yield* personsRun).queueHeld);
+          }
+        }),
+    );
+
+    it.effect(
+      "passes over a person's message for an agent that is switched off, until it's on again",
+      () =>
+        Effect.gen(function* () {
+          const world = yield* working("switched-off", ["ann"]);
+          const queue = (text: string, account: string | typeof otherAccount) =>
+            world.send(world.parent, "person", text, "queue_after_active", account);
+          const there = yield* queue("On the other one.", otherAccount);
+          const here = yield* queue("Here.", "gpt-5.4");
+          yield* turnOf(world, world.children[0]!.threadId, "parent", "Ann is done.");
+          yield* reported(world, "Ann is done.");
+          yield* world.switchAgent(otherAccount, false);
+          const goOn = Effect.fnUntraced(function* (turn: typeof there) {
+            yield* world.play(turn, "completed", "Done.");
+            const next = yield* world.nextStarted(turn);
+            yield* world.play(next, "running");
+            return next;
+          });
+          const first = yield* goOn(world.turn);
+          assert.equal(first.id, here.id);
+          const report = yield* goOn(first);
+          assert.include(yield* textOf(world, report), "Ann is done.");
+          yield* world.switchAgent(otherAccount, true);
+          assert.equal((yield* goOn(report)).id, there.id);
+        }),
+    );
+
     it.effect(
       "keeps a person's messages behind the turn a restart cut off, unless another turn ran first",
       () =>
@@ -1090,6 +1155,8 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           ),
         ),
       );
+      // The second may have been written into the turn since the worker last ran; it has yet to hand it over.
+      yield* world.deliver;
       yield* world.play(both, "completed", "Both are built.");
       const parent = world.read(world.parent);
       const tasks = parent.pipe(
