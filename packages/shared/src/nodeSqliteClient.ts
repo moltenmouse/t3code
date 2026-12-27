@@ -10,6 +10,7 @@ import * as Result from "effect/Result";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { identity } from "effect/Function";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -195,6 +196,8 @@ const hasLargeBinding = (params: ReadonlyArray<unknown>): boolean => {
 
 // A reader refuses a database outside WAL mode with this code; retrying cannot change that.
 const NOT_WAL = "ERR_SQLITE_NOT_WAL";
+/** aiva P62: a reader that worked before didn't start again in time. That is about this one, not about the database. */
+const SLOW_RESTART = "ERR_READER_SLOW_RESTART";
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
@@ -376,6 +379,8 @@ interface ReaderPool {
 interface ReaderSlot {
   /** By one read or transaction, from before it asks for the reader until it has no more use for it. */
   claimed: boolean;
+  /** Its worker hasn't opened the database yet. */
+  starting: boolean;
 }
 
 // Bind transactions to one worker; fail after its exit instead of resuming outside the transaction on a replacement.
@@ -394,6 +399,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         readonly worker: NodeWorkerThreads.Worker;
         readonly connection: Connection;
         readonly started: Promise<WorkerStartup>;
+        /** When the first read asked for it. */
+        startedAt?: number;
       }
     | undefined;
   let nextRequestId = 0;
@@ -416,7 +423,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     });
     let announce: (startup: WorkerStartup) => void = () => {};
     const started = new Promise<WorkerStartup>((resolve) => {
-      announce = resolve;
+      announce = (startup) => {
+        if (options.shared !== undefined && current?.worker === worker) {
+          options.shared.slot.starting = false;
+        }
+        resolve(startup);
+      };
     });
     let stoppedMessage: string | undefined;
     let inTransaction = false;
@@ -573,25 +585,29 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           if (shared === undefined) return;
           return Effect.suspend(() => {
             if (!pending.has(id)) return Effect.void;
+            // Noted in the step that found it running: it may end in any pause after this.
             // The rest of a transaction may go on without this read. A read of its own keeps the slot until the check, so
             // that no other queues behind it.
-            const left = inTransaction
-              ? Effect.sync(() => givenUp.set(id, () => {}))
-              : Effect.callback<void>((resume) => {
-                  leaving = true;
-                  givenUp.set(id, () => {
-                    leaving = false;
-                    resume(Effect.void);
-                  });
-                });
+            const left = Latch.makeUnsafe(inTransaction);
+            const nothing = () => {};
+            if (inTransaction) givenUp.set(id, nothing);
+            else {
+              leaving = true;
+              givenUp.set(id, () => {
+                // Once: the read may end long after, with another caller leaving by then.
+                givenUp.set(id, nothing);
+                leaving = false;
+                left.openUnsafe();
+              });
+            }
             if (watching) {
               givenUpSinceCheck = true;
-              return left;
+              return left.await;
             }
             watching = true;
             return Effect.andThen(
               Effect.forkIn(watch(shared.pool, shared.slot), workerScope),
-              left,
+              left.await,
             );
           });
         });
@@ -646,6 +662,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       },
     });
     current = { worker, connection, started };
+    if (options.shared !== undefined) options.shared.slot.starting = true;
     return current;
   };
 
@@ -666,7 +683,10 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   );
 
   const retire = (worker: NodeWorkerThreads.Worker) => {
-    if (current?.worker === worker) current = undefined;
+    if (current?.worker === worker) {
+      current = undefined;
+      if (options.shared !== undefined) options.shared.slot.starting = false;
+    }
     void worker.terminate();
   };
 
@@ -685,15 +705,18 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       Effect.withFiber((fiber) => {
         const restore = Context.get(fiber.context, ReadOnly) ?? identity;
         // Readers fall back to the writer; the writer has no fallback, so a slow disk only delays it.
-        // aiva P62: a reader that opened the database before is only slow to start again, on a busy machine: its own slot
-        // waits, where giving up would send every read to the writer.
+        if (options.role !== "reader" || options.shared?.slot.starting !== true) {
+          return restore(Effect.asSome(started));
+        }
+        // aiva P62: from the worker's start, not from this read's, or one that hangs would outlast every caller.
+        const now = fiber.getRef(Clock.Clock).currentTimeMillisUnsafe();
+        const since = (entry.startedAt ??= now);
+        const limit = wasReady ? READER_RESTART_TIMEOUT : READER_STARTUP_TIMEOUT;
         return restore(
-          options.role === "reader"
-            ? Effect.timeoutOption(
-                started,
-                wasReady ? READER_RESTART_TIMEOUT : READER_STARTUP_TIMEOUT,
-              )
-            : Effect.asSome(started),
+          Effect.timeoutOption(
+            started,
+            Duration.millis(Math.max(0, Duration.toMillis(limit) - (now - since))),
+          ),
         );
       }),
       (startup): Effect.Effect<Connection, SqlError> => {
@@ -710,6 +733,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           failedWith(
             outcome ?? {
               message: `${label} did not open the database within ${Duration.toMillis(wasReady ? READER_RESTART_TIMEOUT : READER_STARTUP_TIMEOUT)} ms`,
+              code: wasReady ? SLOW_RESTART : undefined,
             },
             "open",
           ),
@@ -724,6 +748,7 @@ const startFailure = (error: SqlError) => {
   return {
     reason: cause instanceof Error ? cause.message : error.message,
     permanent: Predicate.hasProperty(cause, "code") && cause.code === NOT_WAL,
+    slowRestart: Predicate.hasProperty(cause, "code") && cause.code === SLOW_RESTART,
   };
 };
 
@@ -772,9 +797,10 @@ const makeReader = Effect.fnUntraced(function* (
       : acquire.pipe(
           Effect.map((connection) => (pool.unavailable ? undefined : connection)),
           Effect.catch((error) => {
-            if (pool.unavailable) return Effect.undefined;
+            const { reason, permanent, slowRestart } = startFailure(error);
+            // This read uses the writer, and the slot's next one starts another worker; the other readers stay.
+            if (pool.unavailable || slowRestart) return Effect.undefined;
             pool.unavailable = true;
-            const { reason, permanent } = startFailure(error);
             // Pool state belongs to the client: never log or retry with the failed read's services.
             return Effect.logWarning("SQLite reader worker unavailable; reads use the writer", {
               reason,
@@ -1078,7 +1104,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const readers =
     options.readerWorker && isFileDatabase
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () => {
-          const slot: ReaderSlot = { claimed: false };
+          const slot: ReaderSlot = { claimed: false, starting: false };
           return Effect.map(
             Effect.all([makeReader(options.filename, readerPool, slot), Semaphore.make(1)]),
             ([acquire, lock]) => Object.assign(slot, { acquire, lock }),
@@ -1113,7 +1139,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
         restore(readerAdmission.take(1)),
         Effect.suspend(() => {
           // Holding a permit leaves a slot idle; the lowest wins, so idle slots never start a worker.
-          const reader = readers.find((slot) => !slot.claimed)!;
+          // One still starting, whose caller gave up, is the last choice.
+          const reader =
+            readers.find((slot) => !slot.claimed && !slot.starting) ??
+            readers.find((slot) => !slot.claimed)!;
           reader.claimed = true;
           const release = Effect.andThen(
             Effect.sync(() => {
