@@ -642,6 +642,8 @@ export interface ProviderAdapterV2SteerInput {
   readonly modelSelection?: ModelSelection;
   /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */
   readonly appContext?: ProviderAdapterV2TurnInput["appContext"];
+  /** aiva P57 (upstream's name): T3 sends the message again if a Stop leaves it unread, so nobody is asked to. */
+  readonly requeuedIfUnread?: boolean;
 }
 
 export interface ProviderAdapterV2InterruptInput {

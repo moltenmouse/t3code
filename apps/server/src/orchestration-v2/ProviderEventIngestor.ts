@@ -43,6 +43,7 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import * as ServerConfig from "../config.ts";
+import { aivaReportsJoin } from "../aiva/reportQueue.ts";
 import { storeToolImages } from "../aiva/storedImages.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
@@ -665,8 +666,20 @@ export const layer: Layer.Layer<
                 threadId: input.event.threadId,
                 itemId: idAllocator.derive.userTurnItem({ messageId: input.event.messageId }),
               });
+              // aiva P57: a report a Stop left unread is marked so, and the orchestrator keeps it.
+              const canChange =
+                item?.type === "user_message" ||
+                (item?.type === "notification" &&
+                  item.source.kind === "delegated_task" &&
+                  input.event.status === "cancelled" &&
+                  aivaReportsJoin() &&
+                  (yield* projections.hasRunInterruptRequest(
+                    input.event.threadId,
+                    input.event.runId,
+                  )));
               if (
-                item?.type !== "user_message" ||
+                item === null ||
+                !canChange ||
                 item.runId !== input.event.runId ||
                 item.status === input.event.status ||
                 (item.status !== "pending" && item.status !== "completed")

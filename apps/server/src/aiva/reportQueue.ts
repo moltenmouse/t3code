@@ -18,6 +18,12 @@ const enabledNow = () => loadAivaSettings() !== null;
 /** Whether reports waiting for a session become one message. */
 export const aivaReportsJoin = (enabled: boolean = enabledNow()): boolean => enabled;
 
+/** P57: a report the agent hadn't read when its turn was stopped waits, held, until another turn has run. */
+export const aivaKeepsStoppedReport = (
+  message: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion">,
+  enabled: boolean = enabledNow(),
+): boolean => enabled && message.delegatedCompletion !== undefined;
+
 /** The request id of an MCP `t3_thread_send`, from its message id (`message:mcp:<namespace>:thread-send:<key>`). */
 function sendKey(id: MessageId | undefined): string | undefined {
   const parts = id?.split(":");
