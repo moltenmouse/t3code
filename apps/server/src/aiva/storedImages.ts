@@ -34,8 +34,22 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 export interface OutgoingImage {
   readonly id: string;
   readonly bytes: Buffer;
-  /** Writes the file unless the thread has it already; `flush` waits until the disk has it. */
+  /** Writes the file unless the thread has it; `flush` checks what it has and waits for the disk. */
   readonly save: (attachmentsDir: string, options?: { readonly flush: boolean }) => Promise<void>;
+}
+
+/** Whether the file is there: with `flush`, byte for byte and on the disk, as its writer may not have waited. */
+async function hasFile(file: string, bytes: Buffer, flush: boolean) {
+  if (!flush) return (await NodeFSP.stat(file).catch(() => null))?.size === bytes.byteLength;
+  const stored = await NodeFSP.open(file, "r+").catch(() => null);
+  if (stored === null) return false;
+  try {
+    if (!(await stored.readFile()).equals(bytes)) return false;
+    await stored.sync();
+    return true;
+  } finally {
+    await stored.close();
+  }
 }
 
 /** Its new names too: btrfs may lose a rename that was followed only by flushes of other files. */
@@ -52,14 +66,17 @@ function outgoingImage(threadId: string, mimeType: string, data: string): Outgoi
   if (id === null) return null;
   const save: OutgoingImage["save"] = async (attachmentsDir, options) => {
     const file = NodePath.join(attachmentsDir, `${id}${inferImageExtension({ mimeType })}`);
-    const stored = await NodeFSP.stat(file).catch(() => null);
-    if (stored?.size === bytes.byteLength) return;
+    const flush = options?.flush === true;
+    if (await hasFile(file, bytes, flush)) {
+      if (flush) await flushFolder(attachmentsDir);
+      return;
+    }
     // Whole or not at all: t3 sweeps a `.part` left behind.
     const part = `${file}.${NodeCrypto.randomUUID()}.part`;
     try {
-      await NodeFSP.writeFile(part, bytes, { flush: options?.flush === true });
+      await NodeFSP.writeFile(part, bytes, { flush });
       await NodeFSP.rename(part, file);
-      if (options?.flush === true) await flushFolder(attachmentsDir);
+      if (flush) await flushFolder(attachmentsDir);
     } catch (error) {
       await NodeFSP.rm(part, { force: true });
       throw error;

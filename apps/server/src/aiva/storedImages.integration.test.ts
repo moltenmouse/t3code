@@ -21,6 +21,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import { readToolOutputImage, toolOutputImageBlocks } from "@t3tools/shared/toolOutput";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -47,6 +48,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import { moveImages } from "./storedImages.ts";
 
 const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 const layerConfig = ServerConfig.layerTest(process.cwd(), { prefix: "aiva-stored-images-" }).pipe(
@@ -317,6 +319,26 @@ it.layer(layer)("pictures agents open", (it) => {
           bytes,
         });
       }
+    }),
+  );
+
+  it.effect("a flushed save replaces a file of the same size that isn't the picture", () =>
+    Effect.gen(function* () {
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const { content } = claudeRead(picture(17));
+      const save = Effect.promise(() =>
+        moveImages("thread:flushed", content, (image) =>
+          image.save(attachmentsDir, { flush: true }),
+        ),
+      );
+      const [block] = toolOutputImageBlocks(yield* save);
+      const file = NodePath.join(
+        attachmentsDir,
+        `${readToolOutputImage(block)!.storedImageId!}.png`,
+      );
+      NodeFS.writeFileSync(file, Buffer.alloc(picture(17).length));
+      yield* save;
+      assert.deepEqual(NodeFS.readFileSync(file), picture(17));
     }),
   );
 });
