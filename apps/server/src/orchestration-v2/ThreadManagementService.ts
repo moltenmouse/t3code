@@ -179,6 +179,7 @@ export interface ThreadManagementSendInput {
 
 export interface ThreadManagementSendResult {
   readonly dispatch: Orchestrator.OrchestratorV2DispatchResult;
+  /** aiva P60: of the runs and items, only the message's own. */
   readonly projection: Pick<
     OrchestrationV2ThreadProjection,
     "thread" | "runs" | "messages" | "turnItems"
@@ -917,7 +918,10 @@ const make = Effect.gen(function* () {
   const sendToThread: ThreadManagementServiceShape["sendToThread"] = Effect.fn(
     "ThreadManagementService.sendToThread",
   )(function* (input) {
-    const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"]);
+    // aiva P60: only a running run can be steered; a long session's others are 100 MB for each send.
+    const target = yield* getProjectThreadRecords(input, ["runs", "providerTurns"], {
+      touched: { runningRuns: true },
+    });
     if (target.thread.archivedAt !== null) {
       return yield* new ThreadManagementThreadArchivedError({
         threadId: input.threadId,
@@ -1006,6 +1010,7 @@ const make = Effect.gen(function* () {
     const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
       messageIds: [input.messageId],
       turnItemTypes: ["user_message"],
+      touched: { messageId: input.messageId },
     });
     const message = projection.messages.find((candidate) => candidate.id === input.messageId);
     const run =

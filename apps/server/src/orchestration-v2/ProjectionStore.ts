@@ -417,6 +417,15 @@ export interface ProjectionRecordFilter {
   readonly runIds?: ReadonlyArray<RunId>;
   /** Stop keeps the live queue, latest runs, and older runs with work it still owns. */
   readonly stopRunIds?: ReadonlyArray<RunId>;
+  /**
+   * aiva P60: only what a send or a report looks at: the running runs, this run and the one this message is in, the
+   * provider turns of their current attempts, and the items of the runs that show this message.
+   */
+  readonly touched?: {
+    readonly runningRuns?: true;
+    readonly runId?: RunId;
+    readonly messageId?: MessageId;
+  };
   /** Without `includeLatestRun`, reads through a status index and sorts the matches, so keep it to statuses few runs hold. */
   readonly runStatuses?: ReadonlyArray<OrchestrationV2Run["status"]>;
   /** Keeps the thread's highest-ordinal run even when `runStatuses` excludes it. */
@@ -4121,13 +4130,60 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       );
     });
 
+    /** aiva P60: `touched` as the filters below know it, found in the read's own transaction. */
+    const touchedFilter = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      filter: ProjectionRecordFilter,
+      touched: NonNullable<ProjectionRecordFilter["touched"]>,
+    ) {
+      const messageId = touched.messageId ?? null;
+      const runs = yield* sql<{ readonly run_id: RunId; readonly attempt_id: RunAttemptId | null }>`
+        SELECT run_id, CASE WHEN json_valid(payload_json)
+          THEN json_extract(payload_json, '$.activeAttemptId') END AS attempt_id
+        FROM orchestration_v2_projection_runs
+        WHERE +thread_id = ${threadId} AND run_id IN (
+          SELECT ${touched.runId ?? null}
+          UNION ALL
+          SELECT run_id FROM orchestration_v2_projection_messages
+          WHERE +thread_id = ${threadId} AND message_id = ${messageId}
+          ${
+            touched.runningRuns === true
+              ? sql`UNION ALL
+          SELECT run_id FROM orchestration_v2_projection_runs
+            INDEXED BY orchestration_v2_projection_runs_recovery_idx
+          WHERE thread_id = ${threadId} AND status = 'running'
+            AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')`
+              : sql``
+          }
+        )`;
+      // One sent again as a turn of its own keeps the item of the run it was written into.
+      const items =
+        messageId === null
+          ? []
+          : yield* sql<{ readonly run_id: RunId | null }>`
+        SELECT DISTINCT run_id FROM orchestration_v2_projection_turn_items
+          INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+        WHERE thread_id = ${threadId} AND type IN ('user_message', 'assistant_message')
+          AND json_valid(payload_json) AND json_extract(payload_json, '$.messageId') = ${messageId}`;
+      return {
+        ...filter,
+        runIds: runs.map((run) => run.run_id),
+        providerTurnAttemptIds: runs.flatMap((run) => run.attempt_id ?? []),
+        turnItemRunIds: items.map((item) => item.run_id),
+      } satisfies ProjectionRecordFilter;
+    });
+
     const readCanonicalProjection = Effect.fn("ProjectionStore.readCanonicalProjection")(
       function* (
         threadId: ThreadId,
         window?: ProjectionWindow,
         fields?: ReadonlyArray<ProjectionRecordField>,
-        filter?: ProjectionRecordFilter,
+        requested?: ProjectionRecordFilter,
       ) {
+        const filter =
+          requested?.touched === undefined
+            ? requested
+            : yield* touchedFilter(threadId, requested, requested.touched);
         const threadRows = yield* sql<PayloadRow>`
           SELECT payload_json
           FROM orchestration_v2_projection_threads

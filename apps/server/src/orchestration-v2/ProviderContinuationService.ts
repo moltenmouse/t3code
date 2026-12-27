@@ -131,18 +131,23 @@ export const layer = Layer.effectDiscard(
       },
     );
 
+    // aiva P60: a report's delivery looks at the run that asked and the one the report was written into, no others.
+    const readContinuation = (
+      request: ProviderContinuationRequests.ProviderContinuationRequest,
+    ) => {
+      const completion = request.delegatedCompletion;
+      return threads.getThreadRecords(request.threadId, ["messages", "runs", "providerTurns"], {
+        messageIds: completion === undefined ? [] : [completion.messageId],
+        touched:
+          completion === undefined
+            ? {}
+            : { runId: completion.parentRunId, messageId: completion.messageId },
+      });
+    };
+
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
-        const projection = yield* threads.getThreadRecords(
-          request.threadId,
-          ["messages", "runs", "providerTurns"],
-          {
-            messageIds:
-              request.delegatedCompletion === undefined
-                ? []
-                : [request.delegatedCompletion.messageId],
-          },
-        );
+        const projection = yield* readContinuation(request);
         if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
           yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
             threadId: request.threadId,
@@ -309,16 +314,7 @@ export const layer = Layer.effectDiscard(
                 const retryDelay = yield* nextRetryDelay(retryKey);
                 yield* Effect.gen(function* () {
                   yield* Effect.sleep(`${retryDelay} millis`);
-                  const projection = yield* threads.getThreadRecords(
-                    request.threadId,
-                    ["messages", "runs", "providerTurns"],
-                    {
-                      messageIds:
-                        request.delegatedCompletion === undefined
-                          ? []
-                          : [request.delegatedCompletion.messageId],
-                    },
-                  );
+                  const projection = yield* readContinuation(request);
                   if (currentDelegatedCompletionDelivery(projection, completion) !== undefined) {
                     yield* requests.offer(request);
                   } else {
