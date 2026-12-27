@@ -411,6 +411,7 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           yield* world.play(anns, "running");
           yield* world.play(asked[0]!, "completed", "Bob is done.");
           yield* reported(world, "Bob is done.");
+          const person = yield* world.send(world.parent, "person", "Hello.", "queue_after_active");
           yield* world.open(turn);
           yield* world.restart;
           assert.isTrue((yield* world.waitingReports)[0]?.run.queueHeld);
@@ -424,6 +425,9 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           const text = yield* textOf(world, yield* world.nextStarted(reading));
           assert.include(text, "Bob is done.");
           assert.include(text, "Cyd is done.");
+          // A person's message still waits for a turn that goes well.
+          const { runs } = yield* world.read(world.parent);
+          assert.isTrue(runs.find((run) => run.id === person.id)?.queueHeld);
         }),
     );
 
@@ -490,6 +494,63 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
             yield* world.play(report, "completed", "Read.");
             const next = yield* world.nextStarted(report);
             assert.equal(next.id === person.id, stop !== "since", `Stop ${stop}`);
+          }
+        }),
+    );
+
+    it.effect(
+      "wakes for a person's message first as a result joins a held report, unless they pressed Stop",
+      () =>
+        Effect.gen(function* () {
+          for (const stop of [false, true]) {
+            const world = yield* working(`person-first-${stop}`, ["ann", "bob", "cyd"]);
+            const [ann, bob, cyd] = world.children;
+            const ask = (child: typeof ann) =>
+              world
+                .send(child!.threadId, "parent", "Take your time.")
+                .pipe(Effect.tap((run) => world.play(run, "running")));
+            const cyds = yield* ask(cyd);
+            yield* world.play(world.turn, "completed", "Asked Cyd.");
+            const turn = yield* world.send(world.parent, "person", "Go on.");
+            yield* world.play(turn, "running");
+            // Asked in one turn, so t3 has one report for both.
+            const anns = yield* ask(ann);
+            const bobs = yield* ask(bob);
+            const queue = (from: "mail" | "person", text: string) =>
+              world.send(world.parent, from, text, "queue_after_active");
+            const mail = yield* queue("mail", "You have mail.");
+            yield* world.play(anns, "completed", "Ann is done.");
+            yield* reported(world, "Ann is done.");
+            const person = yield* queue("person", "Hello.");
+            let ended = turn;
+            if (stop) {
+              yield* world.stopped(turn);
+              yield* world.play(turn, "failed", undefined, "provider");
+              // Since the Stop only another report's turn has run, and it went well.
+              yield* world.play(cyds, "completed", "Cyd is done.");
+              ended = yield* world.nextStarted(turn);
+              yield* world.play(ended, "running");
+            }
+            yield* world.play(ended, "completed", "Went on.");
+            const next = yield* world.nextStarted(ended);
+            assert.equal(next.id, stop ? mail.id : person.id);
+            // t3 goes down as that turn starts. As it's up again, Aiva takes back its wake for the mail,
+            // and Bob is done, before t3 takes up the queue.
+            yield* world.recover;
+            if (stop) yield* world.play(next, "cancelled");
+            const held = world
+              .read(world.parent)
+              .pipe(
+                Effect.map(({ runs }) =>
+                  runs.filter((run) => run.queueHeld === true).map((run) => run.id),
+                ),
+              );
+            assert.lengthOf(yield* held, stop ? 2 : 3);
+            yield* world.play(bobs, "completed", "Bob is done.");
+            const first = yield* world.nextStarted(ended);
+            if (stop) assert.include(yield* textOf(world, first), "Bob is done.");
+            else assert.equal(first.id, person.id);
+            assert.deepEqual(yield* held, stop ? [person.id] : []);
           }
         }),
     );

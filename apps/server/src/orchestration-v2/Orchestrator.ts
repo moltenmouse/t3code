@@ -3982,9 +3982,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     options?: { readonly unlessContinuing?: boolean; readonly only?: ReadonlyArray<RunId> },
   ) {
     if (!aivaReleasesQueueHolds()) return;
-    const held = (yield* projectionStore.getHeldQueuedRuns(threadId)).filter(
-      (run) => options?.only?.includes(run.id) !== false,
-    );
+    let held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return;
     const projection = yield* readCommandProjection(threadId);
     if (
@@ -4002,6 +4000,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (latest !== null && options?.unlessContinuing === true) {
       if (yield* awaitsRestartContinuation(latest)) return;
     }
+    // After a turn that went well a person's messages go too, and first: once a report starts, that
+    // turn's end no longer releases them (releaseUnattendedHolds), and more reports may keep coming.
+    if (latest?.status !== "completed")
+      held = held.filter((run) => options?.only?.includes(run.id) !== false);
     const stopped = yield* aivaHeldByStop(threadId, projection.runs, held);
     // One for another account that is out of usage stays: the released queue would stop at it.
     const released: Array<OrchestrationV2Run> = [];
@@ -4030,7 +4032,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /**
    * aiva P51: nothing else wakes a session that only waits for its sub-sessions, or that was given a task behind a
    * failed turn. So its held reports and tasks get a turn once: after a failed turn, or as another result joins a
-   * report. A report's own turn that fails gives no other report one, unless that came in since.
+   * report. A report's own turn that fails gives no other report one, unless that came in since. After a turn that
+   * went well, what a person has waiting goes with them.
    */
   const aivaWakeForHeldWork = Effect.fn("Orchestrator.aivaWakeForHeldWork")(function* (
     threadId: ThreadId,
