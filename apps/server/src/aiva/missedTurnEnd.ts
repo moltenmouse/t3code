@@ -133,14 +133,25 @@ const make = Effect.gen(function* () {
       if (written.committed) yield* report(turn, "put back");
       return true;
     }
-    // A run and its attempt start in one write, so this one was put back to before it, and t3's own end is refused.
-    const putBackToStart = run.status === "starting" && attempt.status === "running";
-    if (!last && !putBackToStart) return false;
-
     const rootNode = records.nodes.find((candidate) => candidate.id === turn.rootNodeId);
     const providerThread = records.providerThreads.find(
       (candidate) => candidate.id === turn.terminal.providerThreadId,
     );
+    const providerTurn = records.providerTurns.find(
+      (candidate) => candidate.id === turn.terminal.providerTurnId,
+    );
+    // A run and its attempt start in one write, so a run at "starting" with an attempt that runs was put back to
+    // before it, and t3's own end is refused. Its adapter's last events before that end are the provider turn's own
+    // and, with the same time, the thread's with the work it left: with both stored, so is what the turn said.
+    const refused =
+      run.status === "starting" &&
+      attempt.status === "running" &&
+      providerTurn !== undefined &&
+      providerTurn.completedAt !== null &&
+      isTerminal(providerTurn.status) &&
+      providerThread !== undefined &&
+      DateTime.isGreaterThanOrEqualTo(providerThread.updatedAt, providerTurn.completedAt);
+    if (!last && !refused) return false;
     const scopeId = rootNode?.checkpointScopeId ?? null;
     if (rootNode === undefined || providerThread === undefined || scopeId === null) return true;
     const { scope } = yield* projections.getCheckpointCaptureContext(turn.threadId, {
@@ -148,9 +159,6 @@ const make = Effect.gen(function* () {
       scopeId,
     });
     if (scope === undefined) return true;
-    const providerTurn = records.providerTurns.find(
-      (candidate) => candidate.id === turn.terminal.providerTurnId,
-    );
     // A failure is stored as it comes in, and its reset time can be better than the one handed over here.
     const { turnItems: failures } = yield* projections.getThreadRecords(
       turn.threadId,

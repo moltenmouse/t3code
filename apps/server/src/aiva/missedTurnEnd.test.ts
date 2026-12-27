@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -16,7 +17,11 @@ const turn = {
   runId: "run",
   attemptId: "attempt",
   rootNodeId: "node",
-  terminal: { status: "completed", providerThreadId: "provider-thread" },
+  terminal: {
+    status: "completed",
+    providerThreadId: "provider-thread",
+    providerTurnId: "provider-turn",
+  },
 } as unknown as MissedTurnEnd.EndedTurn;
 
 /** The net over a store whose first `failures` reads fail, and a turn that was put back to working. */
@@ -91,5 +96,73 @@ it.effect("the last check gets one more try if it fails, and no more", () =>
     assert.deepEqual(yield* recovers.at("1 hour"), { reads: 6, writes: 1 });
     const broken = yield* checks(100);
     assert.deepEqual(yield* broken.at("1 hour"), { reads: 6, writes: 0 });
+  }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  ["before its provider turn has ended", "running", 1, 0],
+  ["before the work it left is stored", "completed", 0, 0],
+  ["once both are stored", "completed", 1, 1],
+] as const)("a turn put back to starting: %s", ([, turnStatus, threadAt, ends]) =>
+  Effect.gen(function* () {
+    const turns = yield* Queue.unbounded<MissedTurnEnd.EndedTurn>();
+    const scopeId = "scope";
+    let ended = 0;
+    yield* Layer.build(
+      MissedTurnEnd.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(MissedTurnEnd.EndedTurns, {
+              offer: (given: MissedTurnEnd.EndedTurn) => Effect.asVoid(Queue.offer(turns, given)),
+              take: Queue.take(turns),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getRunProviderRecords: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: turn.runId,
+                      status: "starting",
+                      activeAttemptId: turn.attemptId,
+                      startedAt: null,
+                    },
+                  ],
+                  attempts: [
+                    { id: turn.attemptId, status: "running", startedAt: DateTime.makeUnsafe(0) },
+                  ],
+                  nodes: [{ id: turn.rootNodeId, checkpointScopeId: scopeId }],
+                  providerThreads: [
+                    {
+                      id: turn.terminal.providerThreadId,
+                      updatedAt: DateTime.makeUnsafe(threadAt),
+                    },
+                  ],
+                  providerTurns: [
+                    {
+                      id: turn.terminal.providerTurnId,
+                      status: turnStatus,
+                      completedAt: turnStatus === "completed" ? DateTime.makeUnsafe(1) : null,
+                    },
+                  ],
+                } as never),
+              getCheckpointCaptureContext: () =>
+                Effect.succeed({ scope: { id: scopeId } } as never),
+              getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
+            }),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(RunExecutionService.RunExecutionServiceV2)({
+              writeMissedEnd: () => Effect.sync(() => ++ended > 0),
+            }),
+            IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layer)),
+          ),
+        ),
+      ),
+    );
+    yield* Queue.offer(turns, turn);
+    yield* TestClock.adjust("2 seconds");
+    assert.equal(ended, ends);
+    // Its last check ends it anyway, as any other turn.
+    yield* TestClock.adjust("1 hour");
+    assert.equal(ended, 1);
   }).pipe(Effect.scoped),
 );
