@@ -1391,29 +1391,16 @@ it.effect.each([
 
 it.effect("a delegated task that cannot be stopped fails the walk after its siblings stop", () =>
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const parentThreadId = ThreadId.make("thread:stop-partial");
     yield* createWatchingThread(parentThreadId, 6);
     yield* send(parentThreadId, "work", "start_immediately");
+    // aiva P58: upstream uses a missing thread here, which the walk passes over now.
+    const unreadable = yield* delegate(parentThreadId, "unreadable task");
     const childThreadId = yield* delegate(parentThreadId, "stoppable task");
-    const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
-    yield* projections.apply({
-      id: EventId.make("event:stop-partial:missing-task"),
-      type: "subagent.updated",
-      threadId: parentThreadId,
-      runId: task.runId!,
-      nodeId: NodeId.make("node:stop-partial:missing"),
-      providerInstanceId: instanceId,
-      occurredAt: yield* DateTime.now,
-      payload: {
-        ...task,
-        id: NodeId.make("node:stop-partial:missing"),
-        childThreadId: ThreadId.make("thread:stop-partial:missing"),
-        startedAt: DateTime.subtract(task.startedAt!, { hours: 1 }),
-      },
-    });
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = '{"obsolete":true}' WHERE thread_id = ${unreadable}`;
 
     const walked = yield* Effect.exit(
       threads.stopDelegatedTasks({

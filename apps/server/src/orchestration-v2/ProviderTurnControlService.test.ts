@@ -176,6 +176,8 @@ function layerProjectionStore(
       getRunCount: () => Effect.die("unused run count"),
       getLatestUserTurnItemId: () => Effect.die("unused latest user message"),
       listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),
+      listIdleAppOwnedChildThreadIds: () => Effect.die("unused listIdleAppOwnedChildThreadIds"),
+      hasRunForDelegatedTask: () => Effect.die("unused hasRunForDelegatedTask"),
       listLiveNestedThreads: () => Effect.die("unused listLiveNestedThreads"),
       getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
       getTurnItem: () => Effect.die("unused turn item read"),
