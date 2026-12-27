@@ -372,6 +372,8 @@ export function commandIndicatesFailure(command: {
 export interface ToolOutputImage {
   readonly mimeType: string;
   readonly data?: string;
+  /** P55 (Aiva): the attachment file holding the image, in place of `data`. */
+  readonly storedImageId?: string;
 }
 
 /** Raster types only, so agent SVG/HTML cannot be served inline. */
@@ -384,7 +386,11 @@ export function readToolOutputImage(block: unknown): ToolOutputImage | null {
   if (typeof mimeType !== "string" || !isProviderSendTurnSupportedImageMimeType(mimeType)) {
     return null;
   }
-  const image = { mimeType: mimeType.toLowerCase() };
+  const storedImageId = (source ?? block).storedImageId;
+  const image = {
+    mimeType: mimeType.toLowerCase(),
+    ...(typeof storedImageId === "string" ? { storedImageId } : {}),
+  };
   return typeof data === "string" ? { ...image, data } : image;
 }
 
@@ -432,7 +438,9 @@ export function mcpToolResultOutput(result: {
 export function omitToolOutputImageData(value: unknown): unknown {
   const omit = (block: unknown) => {
     const image = readToolOutputImage(block);
-    return image?.data === undefined ? block : { type: "image", mimeType: image.mimeType };
+    return image?.data === undefined && image?.storedImageId === undefined
+      ? block
+      : { type: "image", mimeType: image.mimeType };
   };
   if (Array.isArray(value)) return value.map(omit);
   if (Predicate.isObject(value) && Array.isArray(value.content)) {
