@@ -5964,6 +5964,8 @@ interface ClaudeLiveQueryContext {
   closingFor: "stop" | "other" | null;
   // What it had said by itself until then: a turn it finished still has a run waiting to show it.
   wakeBeforeClosing: ReadonlyArray<SDKMessage>;
+  // It takes no more input, though it may need a while to exit.
+  inputClosed: boolean;
   // A turn that had not attached when the CLI exited fails its start with this cause.
   exitCause: Cause.Cause<ClaudeAgentSdkQueryRunnerError> | undefined;
   readonly subagentsFromEarlierProcesses: ReadonlySet<ActiveClaudeSubagent>;
@@ -14550,6 +14552,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
+          // aiva P57: what is sent to a process that a Stop closed is lost, so one still exiting is replaced.
+          if (existing?.inputClosed === true) existing.stopping = true;
           // P15: a process holding a token its account has since renewed is reopened with the new one,
           // even with background work: with a revoked token it can't reach Claude at all.
           const tokenStale =
@@ -14879,6 +14883,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             stopping: false,
             closingFor: null,
             wakeBeforeClosing: [],
+            inputClosed: false,
             exitCause: undefined,
             handedOffSubagents: new Set(),
             subagentsFromEarlierProcesses: new Set(
@@ -14907,6 +14912,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             return context;
           });
+          // From here nothing the replaced process says is taken; what it said while it closed goes too.
+          if (existing !== null)
+            yield* sdkMessageLock.withPermits(1)(dropWakeSaidWhileClosing(existing));
           yield* querySession.messages.pipe(
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
@@ -15285,7 +15293,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   return [false, current];
                 }
                 querySession.lastTurn = context;
-                // It wasn't closed after all.
+                // The interrupt failed before it closed the process.
                 querySession.closingFor = null;
                 return [true, current];
               });
@@ -15504,8 +15512,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       onlyIfRunningInRun: context.input.runId,
                     });
                   }
-                  const completedAt = yield* DateTime.now;
-                  yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
+                  // aiva P57: unless this query's own exit has ended the turn meanwhile.
+                  if ((yield* Ref.get(activeTurn)) === context) {
+                    const completedAt = yield* DateTime.now;
+                    yield* finalizeActiveTurn({ context, status: "interrupted", completedAt });
+                  }
                   if (leavesLaterWake) yield* offerBufferedWake(nativeThreadId);
                 } else if (!context.nativeWakeStarted && !turnInput.resume) {
                   yield* Effect.sleep(CLAUDE_WAKE_TURN_START_DEADLINE).pipe(
@@ -15582,6 +15593,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
                 return;
               }
+              existing.closingFor = "stop";
               yield* closeLiveQueryForNativeThread(nativeThreadId);
               const current = yield* Ref.get(queryContext);
               if (current === null || current.query === existing.query) {
@@ -15622,6 +15634,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ),
                 ),
               );
+              existing.inputClosed = true;
               yield* existing.query.close.pipe(Effect.ignore);
             }
             const closed = yield* Deferred.await(existing.closed).pipe(

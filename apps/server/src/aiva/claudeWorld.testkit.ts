@@ -27,6 +27,7 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -125,8 +126,12 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
   const cwd = yield* checkpointWorkspace("claude-world");
   /** One for each Claude process opened; the newest is the one that runs. */
   const processes: Array<Queue.Queue<SDKMessage, Cause.Done>> = [];
+  const interrupted = new Set<Queue.Queue<SDKMessage, Cause.Done>>();
+  const closed = new Set<Queue.Queue<SDKMessage, Cause.Done>>();
   /** What a stopped Claude still says before it's gone; undefined leaves it running until t3 closes. */
   let closing: ReadonlyArray<SDKMessage> | undefined;
+  /** Whether a closed Claude takes no more input but doesn't go away. */
+  let lingers = false;
   const prompts: Array<string> = [];
   const dependencies = {
     fileSystem: yield* FileSystem.FileSystem,
@@ -178,7 +183,11 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
               ),
               (sdkMessages) => ({
                 messages: Stream.fromQueue(sdkMessages),
-                offer: (message) => Effect.sync(() => void prompts.push(message.uuid ?? "")),
+                // What is sent to a closed one is lost, as the SDK's closed input loses it.
+                offer: (message) =>
+                  Effect.sync(() => {
+                    if (!closed.has(sdkMessages)) prompts.push(message.uuid ?? "");
+                  }),
                 setModel: () => Effect.void,
                 applyFlagSettings: () => Effect.void,
                 setPermissionMode: () => Effect.void,
@@ -192,12 +201,16 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
                 reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
                 listPermissionRules: Effect.die("unexpected permission rules read"),
                 stopTask: () => Effect.void,
-                interrupt: Effect.suspend(() => Queue.offerAll(sdkMessages, closing ?? [])).pipe(
-                  Effect.asVoid,
-                ),
-                close: Effect.suspend(() =>
-                  closing === undefined ? Effect.void : Effect.asVoid(Queue.end(sdkMessages)),
-                ),
+                interrupt: Effect.suspend(() => {
+                  interrupted.add(sdkMessages);
+                  return Queue.offerAll(sdkMessages, closing ?? []);
+                }).pipe(Effect.asVoid),
+                close: Effect.gen(function* () {
+                  if (closing === undefined || closed.has(sdkMessages)) return;
+                  closed.add(sdkMessages);
+                  if (!interrupted.has(sdkMessages)) yield* Queue.offerAll(sdkMessages, closing);
+                  if (!lingers) yield* Queue.end(sdkMessages);
+                }),
               }),
             ),
           forkSession: () => Effect.die("unused"),
@@ -233,7 +246,7 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
     let written = 0;
     const projection = orchestrator.getThreadProjection(threadId);
     /** A person's message, sent the way the app does when the session is busy. */
-    const dispatch = (id: string) =>
+    const dispatch = (id: string, model?: string) =>
       orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make(id),
@@ -242,9 +255,32 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
         text: `Message ${id}`,
         attachments: [],
         dispatchMode: { type: "queue_after_active" },
+        ...(model === undefined ? {} : { modelSelection: { ...modelSelection, model } }),
         createdBy: "user",
         creationSource: "web",
       });
+    /** A Stop of a Claude that lingers: t3 gives up waiting for it. */
+    const stopLingering = Effect.fnUntraced(function* (...frames: ReadonlyArray<SDKMessage>) {
+      closing = frames;
+      lingers = true;
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`stop:${++written}`),
+        threadId,
+      });
+      const waiting = yield* Effect.forkChild(worker.drain());
+      yield* settleLocked;
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(waiting);
+      lingers = false;
+      yield* settle;
+    });
+    /** What the Claude before this one still says, and that it's gone at last. */
+    const goesAtLast = (...frames: ReadonlyArray<SDKMessage>) =>
+      Queue.offerAll(processes.at(-2)!, frames).pipe(
+        Effect.andThen(Queue.end(processes.at(-2)!)),
+        Effect.andThen(settle),
+      );
     /** A person's Stop, and what Claude still says as it closes; `before` is what it says until t3 gets to it. */
     const stop = Effect.fnUntraced(function* (
       frames: ReadonlyArray<SDKMessage>,
@@ -264,7 +300,8 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
       yield* then;
       yield* settle;
     });
-    const send = (id: string) => Effect.andThen(dispatch(id), worker.drain());
+    const send = (id: string, model?: string) =>
+      Effect.andThen(dispatch(id, model), worker.drain());
     /** Written into the turn that runs. */
     const steer = Effect.fnUntraced(function* (
       id: string,
@@ -352,6 +389,9 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
       send,
       steer,
       stop,
+      stopLingering,
+      goesAtLast,
+      opened: () => processes.length,
       /** What Claude says from now on when t3 closes it, if that isn't by `stop`. */
       closesWith: (...frames: ReadonlyArray<SDKMessage>) => {
         closing = frames;

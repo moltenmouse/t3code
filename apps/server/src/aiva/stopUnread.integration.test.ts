@@ -441,3 +441,50 @@ it.effect.each(["restart", "stall"] as const)(
       }),
     ),
 );
+
+it.effect("a Stop of what a finished turn left running opens no turn either", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.claude(t3.answers("Building."), background("task_started"), result());
+      yield* t3.stop([background("task_notification"), init(), says("Built.")]);
+      yield* TestClock.adjust("2 minutes");
+      yield* t3.settle;
+      assert.deepEqual(yield* runsOf(t3), ["completed"]);
+      yield* t3.send("next");
+      yield* t3.claude(t3.answers("Hello."), result());
+      assert.deepEqual(yield* runsOf(t3), ["completed", "completed"]);
+    }),
+  ),
+);
+
+it.effect.each([
+  { model: "the same model", id: undefined },
+  { model: "another model", id: "claude-opus-4-6" },
+])("a message sent while a stopped Claude lingers gets a new one: $model", ({ id }) =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.claude(t3.answers("Working."), background("task_started"));
+      yield* t3.steer("written");
+      yield* t3.stopLingering(stoppedResult(), init(), says("Sure"));
+      assert.deepEqual(yield* runsOf(t3), ["interrupted"]);
+      yield* t3.send("next", id);
+      yield* t3.settle;
+      assert.equal(t3.opened(), 2);
+      assert.lengthOf(t3.prompts, 3);
+      yield* t3.goesAtLast(says("Never mind."), result());
+      assert.deepEqual(yield* runsOf(t3), ["interrupted", "running"]);
+      yield* t3.claude(t3.answers("Building."), background("task_started"), result());
+      // The new one's own turn has only its own words.
+      yield* t3.claude(background("task_notification"), init(), says("Built."), result());
+      assert.deepEqual(yield* runsOf(t3), ["interrupted", "completed", "completed"]);
+      assert.deepEqual(
+        (yield* t3.projection).messages
+          .filter((message) => message.role === "assistant")
+          .map((message) => message.text),
+        ["Working.", "Building.", "Built."],
+      );
+    }),
+  ),
+);
