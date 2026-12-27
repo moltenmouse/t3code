@@ -13,8 +13,10 @@ import {
   CommandId,
   type EventId,
   MessageId,
+  NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  RunId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -28,7 +30,9 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -135,6 +139,7 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     >();
   let endedTurns: MissedTurnEnd.EndedTurnsShape | undefined;
   let duringCapture: Effect.Effect<void> = Effect.void;
+  let duringWithdrawal: Effect.Effect<void> | undefined;
   /** Runs what a test wants while t3 takes a turn's checkpoint, once it has read the turn. */
   const wrapProjectionStore = (
     store: ProjectionStore.ProjectionStoreV2Shape,
@@ -142,6 +147,15 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     ...store,
     getCheckpointCaptureContext: (...args) =>
       store.getCheckpointCaptureContext(...args).pipe(Effect.tap(() => duringCapture)),
+    getThreadRecords: (id, fields, filter) =>
+      store.getThreadRecords(id, fields, filter).pipe(
+        Effect.tap(() => {
+          const effect = duringWithdrawal;
+          if (effect === undefined || filter?.subagentRunIds === undefined) return Effect.void;
+          duringWithdrawal = undefined;
+          return effect;
+        }),
+      ),
   });
   const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
@@ -189,36 +203,45 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
     const eventSink = yield* EventSink.EventSinkV2;
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create"),
-      threadId,
-      projectId: ProjectId.make("project:missed-turn-end"),
-      title: "Missed turn end",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: cwd,
-      createdBy: "user",
-      creationSource: "web",
-    });
+    const createThread = (id: ThreadId) =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${id}`),
+        threadId: id,
+        projectId: ProjectId.make("project:missed-turn-end"),
+        title: "Missed turn end",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    yield* createThread(threadId);
+    let written = 0;
     const projection = orchestrator.getThreadProjection(threadId);
     /** A person's message, sent the way the app does when the session is busy. */
-    const send = (id: string) =>
-      orchestrator
-        .dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(id),
-          threadId,
-          messageId: MessageId.make(id),
-          text: `Message ${id}`,
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "user",
-          creationSource: "web",
-        })
-        .pipe(Effect.andThen(worker.drain()));
+    const dispatch = (id: string) =>
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(id),
+        threadId,
+        messageId: MessageId.make(id),
+        text: `Message ${id}`,
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+    const send = (id: string) => Effect.andThen(dispatch(id), worker.drain());
+    const withdraw = (runId: RunId) =>
+      orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("mcp:withdraw"),
+        threadId,
+        runId,
+      });
     const statusOf = (find: string | ((run: OrchestrationV2Run) => boolean)) =>
       Effect.map(
         projection,
@@ -227,13 +250,16 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
             ?.status,
       );
     /** Lets t3 do what it has to, without its clock moving. */
-    const settle = Effect.gen(function* () {
+    const settleWith = Effect.fnUntraced(function* (work: ReturnType<typeof worker.drain>) {
       for (let round = 0; round < 40; round++) {
-        yield* worker.drain();
+        yield* work;
         // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- its Git runs in child processes, and half these tests are about t3 doing nothing, which no event marks.
         yield* TestClock.withLive(Effect.sleep("5 millis"));
       }
     });
+    const settle = settleWith(worker.drain());
+    /** The same while a test holds the thread's lock, which some of the worker's jobs wait for. */
+    const settleLocked = settleWith(Effect.succeed(0));
     const claude = (...frames: ReadonlyArray<SDKMessage>) =>
       Effect.andThen(Queue.offerAll(sdkMessages, frames), settle);
     /** Claude takes the newest prompt up. */
@@ -264,20 +290,30 @@ const makeWorld = Effect.fn("missedTurnEnd.makeWorld")(function* () {
     });
     return {
       projection,
+      read: orchestrator.getThreadProjection,
+      createThread,
+      dispatch,
       send,
+      withdraw,
       statusOf,
       settle,
+      settleLocked,
       claude,
       answers,
       setBack,
       write: (event: Omit<OrchestrationV2DomainEvent, "id">) =>
         eventSink.write({
-          events: [{ ...event, id: "event:test" as EventId } as OrchestrationV2DomainEvent],
+          events: [
+            { ...event, id: `event:test:${++written}` as EventId } as OrchestrationV2DomainEvent,
+          ],
         }),
       endedTurns: endedTurns!,
       prompts,
       duringCapture: (effect: Effect.Effect<void>) => {
         duringCapture = effect;
+      },
+      duringWithdrawal: (effect: Effect.Effect<void>) => {
+        duringWithdrawal = effect;
       },
     };
   });
@@ -473,6 +509,317 @@ it.effect("a turn whose end t3 never wrote is ended in full, once t3 has had its
         "completed",
       );
       assert.notEqual(yield* t3.statusOf("person"), "queued");
+    }),
+  ),
+);
+
+it.effect("25 December: a turn that runs while a report of it is withdrawn ends as it should", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.dispatch("first");
+      const first = Effect.map(t3.projection, ({ runs }) =>
+        runs.find((run) => run.userMessageId === "first")!,
+      );
+      const run = yield* first;
+      assert.equal(run.status, "starting");
+      const now = yield* DateTime.now;
+      const at = { threadId, providerInstanceId: run.providerInstanceId, occurredAt: now };
+      const report = {
+        ...run,
+        id: RunId.make("run:report"),
+        ordinal: 2,
+        userMessageId: MessageId.make("report"),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "queued" as const,
+        queuePosition: 1,
+      };
+      const generation = 1;
+      yield* t3.write({
+        ...at,
+        type: "run.updated",
+        runId: run.id,
+        payload: {
+          ...run,
+          delegatedCompletion: {
+            disposition: "open",
+            nextGeneration: 2,
+            delivery: { generation, messageId: report.userMessageId, taskIds: [] },
+          },
+        },
+      });
+      yield* t3.write({ ...at, type: "run.updated", runId: report.id, payload: report });
+      yield* t3.write({
+        ...at,
+        type: "message.updated",
+        runId: report.id,
+        payload: {
+          id: report.userMessageId,
+          threadId,
+          runId: report.id,
+          nodeId: null,
+          role: "user",
+          createdBy: "agent",
+          creationSource: "mcp",
+          text: "A task is done.",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          delegatedCompletion: { parentRunId: run.id, generation, taskIds: [] },
+        },
+      });
+      // The withdrawal has read the turn as it starts. The turn runs and ends before that's written; what Claude says
+      // of it waits, as t3 stores a turn's first event under the lock the withdrawal holds.
+      t3.duringWithdrawal(
+        Effect.gen(function* () {
+          yield* t3.settle;
+          assert.equal((yield* first).status, "running");
+          yield* t3.claude(t3.answers("Done."), result(), state("idle"));
+          assert.equal((yield* first).status, "running");
+        }).pipe(Effect.orDie),
+      );
+      yield* t3.withdraw(report.id);
+      assert.equal((yield* first).delegatedCompletion?.disposition, "disposed");
+      yield* t3.settle;
+      assert.equal((yield* first).status, "completed");
+      assert.isNotNull((yield* first).startedAt);
+      yield* t3.send("person");
+      assert.equal(yield* t3.statusOf("person"), "running");
+    }),
+  ),
+);
+
+it.effect("25 December: a turn put back to starting while it ran ends once Claude is idle", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      const first = Effect.map(t3.projection, ({ runs }) =>
+        runs.find((run) => run.userMessageId === "first")!,
+      );
+      const run = yield* first;
+      assert.equal(run.status, "running");
+      // What a command that read it before it ran wrote over it.
+      yield* t3.write({
+        type: "run.updated",
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: yield* DateTime.now,
+        payload: { ...run, status: "starting", startedAt: null },
+      });
+      yield* t3.send("person");
+      yield* t3.claude(t3.answers("Done."), result(), state("idle"));
+      // t3's own end is refused: it expects a running turn.
+      assert.equal((yield* first).status, "starting");
+      assert.equal(yield* t3.statusOf("person"), "queued");
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.deepEqual((yield* first).startedAt, run.startedAt);
+      assert.isNotNull((yield* first).checkpointId);
+      assert.equal((yield* first).status, "completed");
+      assert.equal(yield* t3.statusOf("person"), "running");
+    }),
+  ),
+);
+
+/** A sub-session whose task is still open after its first turn. */
+const openTask = Effect.fnUntraced(function* (t3: World) {
+  const parentId = ThreadId.make("thread:parent");
+  yield* t3.createThread(parentId);
+  yield* t3.send("first");
+  yield* t3.claude(t3.answers("Not done yet."), result(), state("idle"));
+  // Its task is still open: it takes a second turn.
+  const { thread, runs } = yield* t3.projection;
+  const now = yield* DateTime.now;
+  const taskId = NodeId.make("node:task");
+  const parentRun = {
+    ...runs[0]!,
+    id: RunId.make("run:parent"),
+    threadId: parentId,
+    userMessageId: MessageId.make("message:parent"),
+    activeAttemptId: null,
+    checkpointId: null,
+  };
+  yield* t3.write({
+    type: "run.updated",
+    threadId: parentId,
+    runId: parentRun.id,
+    occurredAt: now,
+    payload: parentRun,
+  });
+  yield* t3.write({
+    type: "subagent.updated",
+    threadId: parentId,
+    runId: parentRun.id,
+    occurredAt: now,
+    payload: {
+      id: taskId,
+      threadId: parentId,
+      runId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+      providerInstanceId: parentRun.providerInstanceId,
+      providerThreadId: null,
+      childThreadId: threadId,
+      nativeTaskRef: null,
+      prompt: "Do it.",
+      title: "Do it",
+      model: null,
+      completionWake: "always",
+      completionDelivery: { state: "pending", observedByRunId: null },
+      status: "running",
+      result: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+    },
+  });
+  yield* t3.write({
+    type: "thread.metadata-updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      ...thread,
+      lineage: {
+        parentThreadId: parentId,
+        relationshipToParent: "subagent",
+        rootThreadId: parentId,
+      },
+      forkedFrom: { type: "node", nodeId: taskId },
+    },
+  });
+  const parent = t3.read(parentId);
+  return {
+    task: Effect.map(parent, ({ subagents }) => subagents[0]!),
+    reports: Effect.map(parent, ({ messages }) =>
+      messages.flatMap((message) =>
+        message.delegatedCompletion === undefined ? [] : [message.text],
+      ),
+    ),
+  };
+});
+
+/** What a command that read the run before it ran wrote over it. */
+const putBackToStart = Effect.fnUntraced(function* (t3: World, id: string) {
+  const run = (yield* t3.projection).runs.find((candidate) => candidate.userMessageId === id)!;
+  assert.equal(run.status, "running");
+  yield* t3.write({
+    type: "run.updated",
+    threadId,
+    runId: run.id,
+    occurredAt: yield* DateTime.now,
+    payload: { ...run, status: "starting", startedAt: null },
+  });
+  return run;
+});
+
+it.effect("25 December: a sub-session's turn ended that way still reports its answer", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      const { task, reports } = yield* openTask(t3);
+      yield* t3.send("second");
+      yield* t3.settle;
+      yield* putBackToStart(t3, "second");
+      yield* t3.claude(t3.answers("The answer."), result(), state("idle"));
+      assert.equal((yield* task).status, "running");
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.equal((yield* task).status, "completed");
+      assert.equal((yield* task).result, "The answer.");
+      assert.lengthOf(yield* reports, 1);
+      assert.include((yield* reports)[0], "The answer.");
+    }),
+  ),
+);
+
+it.effect("a turn put back to starting isn't ended before its answer is stored", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      const { task, reports } = yield* openTask(t3);
+      yield* t3.dispatch("second");
+      yield* t3.dispatch("third");
+      const third = (yield* t3.projection).runs.find((run) => run.userMessageId === "third")!;
+      assert.equal(third.status, "queued");
+      // A slow command holds the thread's lock from before the turn starts, and storing a turn's first event takes it.
+      const held = yield* Deferred.make<void>();
+      const holds = yield* Deferred.make<void>();
+      t3.duringWithdrawal(Effect.andThen(Deferred.succeed(holds, undefined), Deferred.await(held)));
+      const withdrawal = yield* Effect.forkChild(t3.withdraw(third.id));
+      yield* Deferred.await(holds);
+      yield* t3.settle;
+      const second = yield* putBackToStart(t3, "second");
+      yield* t3.claude(t3.answers("The answer."), result(), state("idle"));
+      const stored = Effect.map(t3.projection, ({ runs, providerTurns }) => ({
+        run: runs.find((run) => run.id === second.id)?.status,
+        turn: providerTurns.find((turn) => turn.runAttemptId === second.activeAttemptId)?.status,
+      }));
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settleLocked;
+      assert.deepEqual(yield* stored, { run: "starting", turn: undefined });
+      assert.equal((yield* task).status, "running");
+      assert.lengthOf(yield* reports, 0);
+
+      yield* Deferred.succeed(held, undefined);
+      yield* Fiber.join(withdrawal);
+      yield* t3.settle;
+      assert.deepEqual(yield* stored, { run: "starting", turn: "completed" });
+      yield* TestClock.adjust("5 seconds");
+      yield* t3.settle;
+      assert.equal((yield* stored).run, "completed");
+      assert.equal((yield* task).result, "The answer.");
+      yield* TestClock.adjust("2 minutes");
+      yield* t3.settle;
+      assert.lengthOf(yield* reports, 1);
+      assert.include((yield* reports)[0], "The answer.");
+    }),
+  ),
+);
+
+it.effect("a turn put back to starting that hits its limit keeps the error t3 stored", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.settle;
+      yield* putBackToStart(t3, "first");
+      const resetsAt = 1_800_000_000;
+      yield* t3.claude(
+        frame({
+          type: "rate_limit_event",
+          rate_limit_info: { status: "rejected", rateLimitType: "seven_day", resetsAt },
+        }),
+        says("You've hit your limit", {
+          error: "rate_limit",
+          api_error_status: 429,
+          user_message_uuid: t3.prompts.at(-1),
+        }),
+        result({
+          is_error: true,
+          terminal_reason: "api_error",
+          api_error_status: 429,
+          result: "API Error: Request rejected (429)",
+        }),
+        state("idle"),
+      );
+      const errors = Effect.map(t3.projection, ({ turnItems }) =>
+        turnItems.filter((item) => item.type === "error"),
+      );
+      const stored = yield* errors;
+      assert.equal(yield* t3.statusOf("first"), "starting");
+      assert.lengthOf(stored, 1);
+      assert.equal(stored[0]?.failure?.class, "usage_limit");
+      assert.equal(
+        stored[0]?.failure?.resetAt,
+        DateTime.formatIso(DateTime.makeUnsafe(resetsAt * 1000)),
+      );
+
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.equal(yield* t3.statusOf("first"), "failed");
+      assert.deepEqual(yield* errors, stored);
     }),
   ),
 );

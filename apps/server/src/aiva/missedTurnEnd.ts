@@ -87,11 +87,13 @@ const make = Effect.gen(function* () {
       turn.runId,
       turn.rootNodeId,
     );
-    const run = records.runs.find((candidate) => candidate.id === turn.runId);
+    const stale = records.runs.find((candidate) => candidate.id === turn.runId);
     // The run has another turn now (a restart or a retry), or has ended.
-    if (run === undefined || !isOpen(run) || run.activeAttemptId !== turn.attemptId) return true;
+    if (stale === undefined || !isOpen(stale) || stale.activeAttemptId !== turn.attemptId)
+      return true;
     const attempt = records.attempts.find((candidate) => candidate.id === turn.attemptId);
     if (attempt === undefined) return true;
+    const run = { ...stale, startedAt: stale.startedAt ?? attempt.startedAt };
 
     if (isTerminal(attempt.status)) {
       // The end was written and something put the run back since. Only the run itself is wrong. Its delegated
@@ -131,12 +133,25 @@ const make = Effect.gen(function* () {
       if (written.committed) yield* report(turn, "put back");
       return true;
     }
-    if (!last) return false;
-
     const rootNode = records.nodes.find((candidate) => candidate.id === turn.rootNodeId);
     const providerThread = records.providerThreads.find(
       (candidate) => candidate.id === turn.terminal.providerThreadId,
     );
+    const providerTurn = records.providerTurns.find(
+      (candidate) => candidate.id === turn.terminal.providerTurnId,
+    );
+    // A run and its attempt start in one write, so a run at "starting" with an attempt that runs was put back to
+    // before it, and t3's own end is refused. Its adapter's last events before that end are the provider turn's own
+    // and, with the same time, the thread's with the work it left: with both stored, so is what the turn said.
+    const refused =
+      run.status === "starting" &&
+      attempt.status === "running" &&
+      providerTurn !== undefined &&
+      providerTurn.completedAt !== null &&
+      isTerminal(providerTurn.status) &&
+      providerThread !== undefined &&
+      DateTime.isGreaterThanOrEqualTo(providerThread.updatedAt, providerTurn.completedAt);
+    if (!last && !refused) return false;
     const scopeId = rootNode?.checkpointScopeId ?? null;
     if (rootNode === undefined || providerThread === undefined || scopeId === null) return true;
     const { scope } = yield* projections.getCheckpointCaptureContext(turn.threadId, {
@@ -144,15 +159,17 @@ const make = Effect.gen(function* () {
       scopeId,
     });
     if (scope === undefined) return true;
-    const providerTurn = records.providerTurns.find(
-      (candidate) => candidate.id === turn.terminal.providerTurnId,
-    );
     // A failure is stored as it comes in, and its reset time can be better than the one handed over here.
     const { turnItems: failures } = yield* projections.getThreadRecords(
       turn.threadId,
       ["turnItems"],
       { turnItemRunIds: [run.id], turnItemTypes: ["error"], turnItemStatuses: ["failed"] },
     );
+    const failureItemPersisted = failures.some(
+      (item) => item.providerTurnId === turn.terminal.providerTurnId,
+    );
+    // The one thing stored after those two.
+    if (!last && turn.terminal.status === "failed" && !failureItemPersisted) return false;
     const ended = yield* runExecution.writeMissedEnd({
       run,
       rootNode,
@@ -160,9 +177,7 @@ const make = Effect.gen(function* () {
       providerThread,
       checkpointScope: scope,
       terminal: turn.terminal,
-      failureItemPersisted: failures.some(
-        (item) => item.providerTurnId === turn.terminal.providerTurnId,
-      ),
+      failureItemPersisted,
       ...(providerTurn === undefined || isTerminal(providerTurn.status)
         ? {}
         : {
