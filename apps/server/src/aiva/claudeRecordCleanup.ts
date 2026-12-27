@@ -1,0 +1,293 @@
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off -- a command of its own, run beside a live t3.
+/**
+ * P56 (AIV-1002): swaps the pictures tools gave Claude for a short note in Claude Code's own records,
+ * which keep each one twice and send them all again on resume. Only for t3's sessions at rest, looked up
+ * again before each swap. Pictures a person sent stay: the agent couldn't open those again.
+ */
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+import { freeBytes } from "./imageCleanup.ts";
+
+export const REMOVED_IMAGE_NOTE =
+  "[Picture removed to save space. Open the file or take the screenshot again to see it.]";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const READ_BYTES = 8 * 1024 * 1024;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isImageBlock = (value: unknown) =>
+  isRecord(value) &&
+  value.type === "image" &&
+  isRecord(value.source) &&
+  value.source.type === "base64";
+
+/** A record line without its tools' pictures, and how many went; the same line when it has none. */
+function withoutToolImages(line: string): {
+  readonly line: string;
+  readonly images: number;
+} {
+  let entry: unknown;
+  try {
+    entry = JSON.parse(line);
+  } catch {
+    return { line, images: 0 };
+  }
+  if (!isRecord(entry) || entry.type !== "user") return { line, images: 0 };
+  let images = 0;
+  const noted = (blocks: ReadonlyArray<unknown>) =>
+    blocks.map((block) =>
+      isImageBlock(block) ? { type: "text", text: REMOVED_IMAGE_NOTE } : block,
+    );
+  const next: Record<string, unknown> = { ...entry };
+  if (isRecord(entry.message) && Array.isArray(entry.message.content)) {
+    const content = entry.message.content.map((part: unknown) => {
+      if (!isRecord(part) || part.type !== "tool_result" || !Array.isArray(part.content))
+        return part;
+      const found = part.content.filter(isImageBlock).length;
+      images += found;
+      return found === 0 ? part : { ...part, content: noted(part.content) };
+    });
+    next.message = { ...entry.message, content };
+  }
+  if (images === 0) return { line, images: 0 };
+  // Claude Code's own copy of the result, which it shows and never sends.
+  const copy = entry.toolUseResult;
+  if (Array.isArray(copy)) next.toolUseResult = noted(copy);
+  else if (isRecord(copy) && Array.isArray(copy.content))
+    next.toolUseResult = { ...copy, content: noted(copy.content) };
+  else if (isRecord(copy) && copy.type === "image" && isRecord(copy.file)) {
+    const { base64: _base64, ...file } = copy.file;
+    next.toolUseResult = { ...copy, file };
+  }
+  return { line: JSON.stringify(next), images };
+}
+
+/** Whether t3 lets this native session be touched, and if not, why. */
+export type SessionState = "still" | "at work" | "used lately" | "not t3's";
+
+/** What t3 knows of its native sessions now: whose they are, then what each of those threads is doing. */
+function readSessionStates(db: NodeSqlite.DatabaseSync, idleSince: number) {
+  const threads = new Map<string, Set<string>>();
+  for (const { native, thread } of db
+    .prepare(`
+      SELECT json_extract(payload_json, '$.nativeThreadRef.nativeId') AS native, thread_id AS thread
+        FROM orchestration_v2_projection_provider_threads
+        WHERE json_valid(payload_json) AND thread_id IS NOT NULL
+      UNION SELECT json_extract(payload_json, '$.nativeThreadId'), thread_id
+        FROM orchestration_v2_projection_run_attempts WHERE json_valid(payload_json)
+    `)
+    .iterate() as Iterable<{ native: string | null; thread: string }>) {
+    if (native === null) continue;
+    const named = threads.get(native);
+    if (named === undefined) threads.set(native, new Set([thread]));
+    else named.add(thread);
+  }
+  const work = db.prepare(`
+    SELECT
+      EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+        AND status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
+      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_sessions AS session
+        WHERE session.status NOT IN ('stopped', 'error') AND (session.thread_id = ?1
+          OR session.provider_session_id IN (
+            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+            WHERE thread_id = ?1))) AS busy,
+      (SELECT MAX(COALESCE(completed_at, requested_at)) FROM orchestration_v2_projection_runs
+        WHERE thread_id = ?1) AS last
+  `);
+  return (nativeId: string): SessionState => {
+    const named = threads.get(nativeId);
+    if (named === undefined) return "not t3's";
+    let state: SessionState = "still";
+    for (const thread of named) {
+      const { busy, last } = work.get(thread) as { busy: number; last: string | null };
+      if (busy === 1) return "at work";
+      if (last !== null && Date.parse(last) > idleSince) state = "used lately";
+    }
+    return state;
+  };
+}
+
+/** Copies `size` bytes of a record to `to` (when given) without its tools' pictures. */
+function rewrite(from: number, size: number, to: number | null) {
+  let images = 0;
+  let written = 0;
+  let rest: Array<Buffer> = [];
+  const put = (bytes: Buffer) => {
+    written += bytes.byteLength;
+    if (to !== null) for (let at = 0; at < bytes.byteLength;) at += NodeFS.writeSync(to, bytes, at);
+  };
+  const line = (bytes: Buffer) => {
+    if (!bytes.includes('"base64"')) return put(bytes);
+    const result = withoutToolImages(bytes.toString("utf8"));
+    images += result.images;
+    put(result.images === 0 ? bytes : Buffer.from(result.line));
+  };
+  for (let position = 0; position < size;) {
+    const chunk = Buffer.allocUnsafe(Math.min(READ_BYTES, size - position));
+    const read = NodeFS.readSync(from, chunk, 0, chunk.byteLength, position);
+    if (read === 0) break;
+    position += read;
+    let start = 0;
+    for (;;) {
+      const end = chunk.subarray(0, read).indexOf(10, start);
+      if (end === -1) break;
+      line(Buffer.concat([...rest, chunk.subarray(start, end)]));
+      put(Buffer.from("\n"));
+      rest = [];
+      start = end + 1;
+    }
+    if (start < read) rest.push(chunk.subarray(start, read));
+  }
+  if (rest.length > 0) line(Buffer.concat(rest));
+  return { images, written };
+}
+
+export interface ClaudeCleanupReport {
+  files: number;
+  bytes: number;
+  /** Files with pictures to swap, their pictures, and the bytes saved. */
+  withImages: number;
+  images: number;
+  bytesSaved: number;
+  /** Files left alone, by why. */
+  left: Record<
+    Exclude<SessionState, "still"> | "changed meanwhile",
+    { files: number; bytes: number }
+  >;
+  diskFull?: true;
+}
+
+export interface ClaudeCleanupInput {
+  readonly dbPath: string;
+  /** Claude Code's config folders; ones that share a `projects` folder count once. */
+  readonly homes: ReadonlyArray<string>;
+  readonly idleDays: number;
+  readonly apply: boolean;
+  readonly keepFreeBytes: number;
+  readonly onProgress?: (report: ClaudeCleanupReport) => void;
+  readonly signal?: AbortSignal;
+}
+
+/** Each session's record, and its sub-agents' (`<session>/subagents/*.jsonl`). */
+function* recordFiles(homes: ReadonlyArray<string>) {
+  const projects = new Set<string>();
+  for (const home of homes) {
+    try {
+      projects.add(NodeFS.realpathSync(NodePath.join(home, "projects")));
+    } catch {
+      // No Claude Code there.
+    }
+  }
+  for (const root of projects) {
+    for (const file of NodeFS.readdirSync(root, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith(".jsonl")) continue;
+      const path = NodePath.join(file.parentPath, file.name);
+      const [, session] = NodePath.relative(root, path).split(NodePath.sep);
+      if (session !== undefined) yield { path, session: session.replace(/\.jsonl$/, "") };
+    }
+  }
+}
+
+export function cleanUpClaudeRecords(input: ClaudeCleanupInput): ClaudeCleanupReport {
+  const db = new NodeSqlite.DatabaseSync(input.dbPath, { readOnly: true, timeout: 5_000 });
+  const none = () => ({ files: 0, bytes: 0 });
+  const report: ClaudeCleanupReport = {
+    files: 0,
+    bytes: 0,
+    withImages: 0,
+    images: 0,
+    bytesSaved: 0,
+    left: {
+      "at work": none(),
+      "used lately": none(),
+      "not t3's": none(),
+      "changed meanwhile": none(),
+    },
+  };
+  try {
+    const idleSince = Date.now() - input.idleDays * DAY_MS;
+    const stateOf = readSessionStates(db, idleSince);
+    for (const { path, session } of recordFiles(input.homes)) {
+      input.signal?.throwIfAborted();
+      const from = NodeFS.openSync(path, "r");
+      try {
+        const before = NodeFS.fstatSync(from);
+        report.files += 1;
+        report.bytes += before.size;
+        const leave = (why: keyof ClaudeCleanupReport["left"]) => {
+          report.left[why].files += 1;
+          report.left[why].bytes += before.size;
+        };
+        const known = stateOf(session);
+        // Written since, by a Claude t3 may not know of.
+        const state = known === "still" && before.mtimeMs > idleSince ? "used lately" : known;
+        if (state !== "still") {
+          leave(state);
+          continue;
+        }
+        const found = rewrite(from, before.size, null);
+        if (found.images === 0) continue;
+        if (input.apply) {
+          if (freeBytes(NodePath.dirname(path)) - found.written < input.keepFreeBytes) {
+            report.diskFull = true;
+            return report;
+          }
+          if (
+            !swap(path, from, before, () => readSessionStates(db, idleSince)(session) === "still")
+          ) {
+            leave("changed meanwhile");
+            continue;
+          }
+        }
+        report.withImages += 1;
+        report.images += found.images;
+        report.bytesSaved += before.size - found.written;
+        input.onProgress?.(report);
+      } finally {
+        NodeFS.closeSync(from);
+      }
+    }
+    return report;
+  } finally {
+    db.close();
+  }
+}
+
+/** Puts the rewritten record in place, unless its session has moved on since. */
+function swap(path: string, from: number, before: NodeFS.Stats, still: () => boolean): boolean {
+  const part = `${path}.aiva-images.part`;
+  const to = NodeFS.openSync(part, "w", before.mode);
+  try {
+    rewrite(from, before.size, to);
+    // Its time stays: t3 and Claude Code go by it for which copy is newest and which are old.
+    NodeFS.futimesSync(to, before.atime, before.mtime);
+    NodeFS.fsyncSync(to);
+    const now = NodeFS.statSync(path);
+    if (
+      now.ino !== before.ino ||
+      now.size !== before.size ||
+      now.mtimeMs !== before.mtimeMs ||
+      !still()
+    ) {
+      NodeFS.rmSync(part);
+      return false;
+    }
+    NodeFS.renameSync(part, path);
+    // Claude Code opens the record by name for each write: one that slipped in just before is carried over.
+    const late = NodeFS.fstatSync(from).size - before.size;
+    if (late > 0) {
+      const tail = Buffer.alloc(late);
+      NodeFS.readSync(from, tail, 0, late, before.size);
+      NodeFS.appendFileSync(path, tail);
+    }
+    return true;
+  } catch (error) {
+    NodeFS.rmSync(part, { force: true });
+    throw error;
+  } finally {
+    NodeFS.closeSync(to);
+  }
+}
