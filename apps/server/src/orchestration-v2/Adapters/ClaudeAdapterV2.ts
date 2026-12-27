@@ -5962,6 +5962,8 @@ interface ClaudeLiveQueryContext {
   stopping: boolean;
   // aiva P57: its turn was interrupted, which closes it; the turns it still starts by itself are nobody's.
   closingFor: "stop" | "other" | null;
+  // What it had said by itself until then: a turn it finished still has a run waiting to show it.
+  wakeBeforeClosing: ReadonlyArray<SDKMessage>;
   // A turn that had not attached when the CLI exited fails its start with this cause.
   exitCause: Cause.Cause<ClaudeAgentSdkQueryRunnerError> | undefined;
   readonly subagentsFromEarlierProcesses: ReadonlySet<ActiveClaudeSubagent>;
@@ -11091,6 +11093,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly message: SDKMessage;
         }) {
           const message = wakeInput.message;
+          // aiva P57: the turn of a closing Claude is nobody's; only how its background work ended still counts.
+          if (
+            (yield* Ref.get(queryContext))?.closingFor != null &&
+            (isClaudeRootTurnFrame(message) || message.type === "result")
+          )
+            return;
           const isNotification =
             message.type === "system" && message.subtype === "task_notification";
           const isPendingTaskNotification =
@@ -11512,6 +11520,34 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return { userTurns, reports: updatedReports };
           });
           return true;
+        });
+
+        // aiva P57: a Stop ends every run that would show what Claude said by itself. A restart or a stalled turn
+        // doesn't, so there only what it said while it closed goes.
+        const dropWakeSaidWhileClosing = Effect.fnUntraced(function* (
+          closed: ClaudeLiveQueryContext,
+        ) {
+          if (closed.closingFor === null) return;
+          const { nativeThreadId, wakeBeforeClosing } = closed;
+          if (closed.closingFor === "stop") {
+            yield* clearWakeStateForNativeThread(nativeThreadId);
+            return;
+          }
+          const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
+          const dropped = buffered.filter((entry) => !wakeBeforeClosing.includes(entry));
+          if (dropped.length === 0) return;
+          yield* replaceWakeBuffer(
+            nativeThreadId,
+            buffered,
+            buffered.filter((entry) => wakeBeforeClosing.includes(entry)),
+            new Set(
+              dropped.flatMap((entry) =>
+                entry.type === "system" && entry.subtype === "task_notification"
+                  ? [entry.task_id]
+                  : [],
+              ),
+            ),
+          );
         });
 
         // A retired wake's dropped tool results still settle the subagents it kept for later frames.
@@ -14842,6 +14878,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             permissionMode: queryOptions.permissionMode,
             stopping: false,
             closingFor: null,
+            wakeBeforeClosing: [],
             exitCause: undefined,
             handedOffSubagents: new Set(),
             subagentsFromEarlierProcesses: new Set(
@@ -15007,8 +15044,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     context.nativeThreadId,
                     context.stopping ? "interrupted" : "failed",
                   );
-                  if (context.closingFor !== null)
-                    yield* clearWakeStateForNativeThread(context.nativeThreadId);
+                  yield* dropWakeSaidWhileClosing(context);
                 } else {
                   yield* endSubagentsOfReplacedQuery(context);
                 }
@@ -15574,6 +15610,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               return next;
             });
             existing.closingFor = turnInput.requestRuntimeRestart === true ? "stop" : "other";
+            existing.wakeBeforeClosing =
+              (yield* Ref.get(wakeBuffers)).get(existing.nativeThreadId)?.messages ?? [];
             if (!(yield* Deferred.isDone(existing.closed))) {
               yield* existing.query.interrupt.pipe(
                 Effect.timeoutOption("10 seconds"),

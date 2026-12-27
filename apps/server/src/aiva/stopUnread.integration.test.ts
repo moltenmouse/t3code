@@ -383,3 +383,61 @@ it.effect("a message sent while Claude closes runs next, and the unread report a
     }),
   ),
 );
+
+it.effect.each(["restart", "stall"] as const)(
+  "an answer Claude had finished by itself is still shown after a %s of the turn that hides it",
+  (what) =>
+    inWorld((t3) =>
+      Effect.gen(function* () {
+        yield* t3.send("first");
+        yield* t3.claude(t3.answers("Building."), background("task_started"), result());
+        yield* t3.send("second");
+        // It answers the build it had started before it takes the message up.
+        yield* t3.claude(
+          background("task_notification"),
+          init(),
+          says("Built."),
+          result({ origin: { kind: "task-notification" } }),
+        );
+        yield* t3.claude(t3.answers("Working."));
+        assert.deepEqual(yield* runsOf(t3), ["completed", "running", "queued"]);
+
+        t3.closesWith(stoppedResult(), init(), says("Never mind."), result());
+        if (what === "restart") {
+          yield* t3.steer("instead", "restart_active");
+          yield* t3.settle;
+          yield* t3.claude(t3.answers("Instead."), result());
+        } else {
+          yield* t3.claude(
+            frame({
+              type: "system",
+              subtype: "api_retry",
+              attempt: 1,
+              max_retries: 10,
+              retry_delay_ms: 1_000,
+              error_status: 529,
+              error: "overloaded",
+            }),
+          );
+          yield* TestClock.adjust("10 minutes");
+          yield* t3.settle;
+        }
+        yield* TestClock.adjust("2 minutes");
+        yield* t3.settle;
+        assert.deepEqual(yield* runsOf(t3), [
+          "completed",
+          what === "restart" ? "completed" : "failed",
+          "completed",
+        ]);
+        const { messages, runs } = yield* t3.projection;
+        const own = runs.find((run) => run.ordinal === 3)!;
+        assert.deepEqual(
+          messages
+            .filter((message) => message.role === "assistant" && message.runId === own.id)
+            .map((message) => message.text),
+          ["Built."],
+        );
+        assert.isFalse(messages.some((message) => message.text === "Never mind."));
+      }),
+    ),
+);

@@ -266,7 +266,10 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
     });
     const send = (id: string) => Effect.andThen(dispatch(id), worker.drain());
     /** Written into the turn that runs. */
-    const steer = Effect.fnUntraced(function* (id: string) {
+    const steer = Effect.fnUntraced(function* (
+      id: string,
+      type: "steer_active" | "restart_active" = "steer_active",
+    ) {
       const run = (yield* projection).runs.find((candidate) => candidate.status === "running");
       assert.ok(run !== undefined);
       yield* orchestrator.dispatch({
@@ -276,7 +279,7 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
         messageId: MessageId.make(id),
         text: `Message ${id}`,
         attachments: [],
-        dispatchMode: { type: "steer_active", targetRunId: run.id },
+        dispatchMode: { type, targetRunId: run.id },
         createdBy: "user",
         creationSource: "web",
       });
@@ -349,6 +352,10 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
       send,
       steer,
       stop,
+      /** What Claude says from now on when t3 closes it, if that isn't by `stop`. */
+      closesWith: (...frames: ReadonlyArray<SDKMessage>) => {
+        closing = frames;
+      },
       withdraw,
       statusOf,
       settle,

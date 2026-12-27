@@ -4265,7 +4265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   /**
    * aiva P57: a report written into a turn and not read when that was stopped is queued again, held as what others
-   * had queued is at a Stop: until a turn that runs after it has gone well.
+   * had queued is at a Stop: until another turn has run.
    */
   const aivaKeepUnreadReports = Effect.fn("Orchestrator.aivaKeepUnreadReports")(function* (
     threadId: ThreadId,
