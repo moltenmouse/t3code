@@ -100,10 +100,12 @@ it.effect("the last check gets one more try if it fails, and no more", () =>
 );
 
 it.effect.each([
-  ["before its provider turn has ended", "running", 1, 0],
-  ["before the work it left is stored", "completed", 0, 0],
-  ["once both are stored", "completed", 1, 1],
-] as const)("a turn put back to starting: %s", ([, turnStatus, threadAt, ends]) =>
+  ["before its provider turn has ended", "running", 1, "completed", [], 0],
+  ["before the work it left is stored", "completed", 0, "completed", [], 0],
+  ["once both are stored", "completed", 1, "completed", [], 1],
+  ["before its error is stored", "failed", 1, "failed", [], 0],
+  ["once its error is stored", "failed", 1, "failed", ["provider-turn"], 1],
+] as const)("a turn put back to starting: %s", ([, turnStatus, threadAt, status, errors, ends]) =>
   Effect.gen(function* () {
     const turns = yield* Queue.unbounded<MissedTurnEnd.EndedTurn>();
     const scopeId = "scope";
@@ -141,13 +143,16 @@ it.effect.each([
                     {
                       id: turn.terminal.providerTurnId,
                       status: turnStatus,
-                      completedAt: turnStatus === "completed" ? DateTime.makeUnsafe(1) : null,
+                      completedAt: turnStatus === "running" ? null : DateTime.makeUnsafe(1),
                     },
                   ],
                 } as never),
               getCheckpointCaptureContext: () =>
                 Effect.succeed({ scope: { id: scopeId } } as never),
-              getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  turnItems: errors.map((providerTurnId) => ({ providerTurnId })),
+                } as never),
             }),
             Layer.mock(EventSink.EventSinkV2)({}),
             Layer.mock(RunExecutionService.RunExecutionServiceV2)({
@@ -158,7 +163,10 @@ it.effect.each([
         ),
       ),
     );
-    yield* Queue.offer(turns, turn);
+    yield* Queue.offer(turns, {
+      ...turn,
+      terminal: { ...turn.terminal, status },
+    } as MissedTurnEnd.EndedTurn);
     yield* TestClock.adjust("2 seconds");
     assert.equal(ended, ends);
     // Its last check ends it anyway, as any other turn.

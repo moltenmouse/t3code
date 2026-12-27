@@ -165,6 +165,11 @@ const make = Effect.gen(function* () {
       ["turnItems"],
       { turnItemRunIds: [run.id], turnItemTypes: ["error"], turnItemStatuses: ["failed"] },
     );
+    const failureItemPersisted = failures.some(
+      (item) => item.providerTurnId === turn.terminal.providerTurnId,
+    );
+    // The one thing stored after those two.
+    if (!last && turn.terminal.status === "failed" && !failureItemPersisted) return false;
     const ended = yield* runExecution.writeMissedEnd({
       run,
       rootNode,
@@ -172,9 +177,7 @@ const make = Effect.gen(function* () {
       providerThread,
       checkpointScope: scope,
       terminal: turn.terminal,
-      failureItemPersisted: failures.some(
-        (item) => item.providerTurnId === turn.terminal.providerTurnId,
-      ),
+      failureItemPersisted,
       ...(providerTurn === undefined || isTerminal(providerTurn.status)
         ? {}
         : {

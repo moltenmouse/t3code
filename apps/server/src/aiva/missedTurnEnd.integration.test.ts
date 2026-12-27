@@ -779,6 +779,51 @@ it.effect("a turn put back to starting isn't ended before its answer is stored",
   ),
 );
 
+it.effect("a turn put back to starting that hits its limit keeps the error t3 stored", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      yield* t3.send("first");
+      yield* t3.settle;
+      yield* putBackToStart(t3, "first");
+      const resetsAt = 1_800_000_000;
+      yield* t3.claude(
+        frame({
+          type: "rate_limit_event",
+          rate_limit_info: { status: "rejected", rateLimitType: "seven_day", resetsAt },
+        }),
+        says("You've hit your limit", {
+          error: "rate_limit",
+          api_error_status: 429,
+          user_message_uuid: t3.prompts.at(-1),
+        }),
+        result({
+          is_error: true,
+          terminal_reason: "api_error",
+          api_error_status: 429,
+          result: "API Error: Request rejected (429)",
+        }),
+        state("idle"),
+      );
+      const errors = Effect.map(t3.projection, ({ turnItems }) =>
+        turnItems.filter((item) => item.type === "error"),
+      );
+      const stored = yield* errors;
+      assert.equal(yield* t3.statusOf("first"), "starting");
+      assert.lengthOf(stored, 1);
+      assert.equal(stored[0]?.failure?.class, "usage_limit");
+      assert.equal(
+        stored[0]?.failure?.resetAt,
+        DateTime.formatIso(DateTime.makeUnsafe(resetsAt * 1000)),
+      );
+
+      yield* TestClock.adjust("2 seconds");
+      yield* t3.settle;
+      assert.equal(yield* t3.statusOf("first"), "failed");
+      assert.deepEqual(yield* errors, stored);
+    }),
+  ),
+);
+
 it.effect("a usage limit t3 stored keeps its reset time when its turn is ended", () =>
   inWorld((t3) =>
     Effect.gen(function* () {
