@@ -254,6 +254,7 @@ import { linkedChildLineage } from "../aiva/linkedChild.ts";
 import { leftTask, PARENT_SET_TASK_RESULT, parentSetLineage } from "../aiva/parentSet.ts";
 import {
   aivaKeepsStoppedReport,
+  aivaStillReports,
   aivaReportsJoin,
   aivaReportText,
   aivaResultText,
@@ -2460,7 +2461,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const delivery = cohort?.delivery;
       if (
         parentRun === undefined ||
-        cohort?.disposition !== "open" ||
+        !aivaStillReports(cohort) ||
         delivery == null ||
         delivery.taskIds.length === 0 ||
         controls.thread.archivedAt !== null ||
@@ -2567,7 +2568,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       parentRun === undefined ||
       cohort === undefined ||
-      cohort.disposition !== "open" ||
+      !aivaStillReports(cohort) ||
       delivery == null ||
       delivery.messageId !== input.messageId ||
       delivery.generation !== ownership?.generation
@@ -4661,17 +4662,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // An interrupted or cancelled wake disposes only the results it carried. The cohort stays
     // open, and its delivery stays the wake's, so the wake's terminal reserves any sibling's result.
     readonly interruptedWakeTaskIds?: ReadonlyArray<NodeId>;
+    readonly keepsFinished?: boolean;
   }) {
     const parentRun = input.projection.runs.find((candidate) => candidate.id === input.parentRunId);
     if (parentRun === undefined) {
-      return;
+      return [];
     }
     const cohort = parentRun.delegatedCompletion;
     const tasks = input.projection.subagents.filter(
       (candidate) => candidate.origin === "app_owned" && candidate.runId === input.parentRunId,
     );
     if (cohort === undefined && tasks.length === 0) {
-      return;
+      return [];
     }
     const emitEvent = emit(input.events, input.command);
     const wakeTaskIds = input.interruptedWakeTaskIds;
@@ -4688,6 +4690,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .map((task) => task.id)
         : [],
     );
+    // AIV-1004: what sub-sessions had finished by a Stop is left for the caller, which has it reported (held). Not
+    // what the turn of a report has that has started: the agent has that one. A report written into a turn and not
+    // handed over yet leaves its results claimed: it goes to nobody now (ProviderTurnControlService.steer), so they
+    // are reported again. One that was handed over and not read is kept by aivaKeepUnreadReports.
+    const delivery = cohort?.delivery ?? null;
+    const sent = completionDeliveryRun(input.projection, delivery);
+    const gone = new Set(
+      sent === undefined || sent.status === "queued" || sent.userMessageId !== delivery?.messageId
+        ? []
+        : delivery.taskIds,
+    );
+    const finished =
+      input.keepsFinished !== true || cohort?.disposition === "disposed" || !aivaReportsJoin()
+        ? []
+        : tasks.filter(
+            (task) =>
+              isTerminalDelegatedTaskStatus(task.status) &&
+              (task.completionDelivery?.state === "claimed" ||
+                task.completionDelivery?.state === "pending") &&
+              !gone.has(task.id),
+          );
     const nextCohort =
       keptTaskIds.size > 0
         ? cohort!
@@ -4711,6 +4734,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     for (const task of tasks) {
       if (
         keptTaskIds.has(task.id) ||
+        finished.includes(task) ||
         task.completionDelivery?.state === "acknowledged" ||
         task.completionDelivery?.state === "delivered" ||
         task.completionDelivery?.state === "disposed"
@@ -4749,6 +4773,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now: input.now,
       });
     }
+    return finished;
   });
 
   const disposeAllDelegatedCompletionCohorts = (input: {
@@ -9116,7 +9141,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? { ...requestedCompletion, messageId: command.messageId }
         : parentRun?.delegatedCompletion?.delivery;
       if (
-        (!keepsStoppedReport && parentRun?.delegatedCompletion?.disposition !== "open") ||
+        (!keepsStoppedReport && !aivaStillReports(parentRun?.delegatedCompletion)) ||
         delivery === null ||
         delivery === undefined ||
         delivery.generation !== requestedCompletion.generation ||
@@ -9427,8 +9452,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !isNativeMaintenanceCommand(command)
         ? aivaLimitedRunAhead(projection, modelSelection, yield* DateTime.now)
         : undefined;
+    // AIV-1004: the results a Stop kept wait, held, as long as no turn has started since.
+    const stoppedRun =
+      delegatedCompletion !== undefined &&
+      projection.runs.find((run) => run.id === delegatedCompletion?.parentRunId)
+        ?.delegatedCompletion?.disposition === "stopped" &&
+      latestRun !== null &&
+      (yield* stopReachedRun(command, command.threadId, (activeRun ?? latestRun).id))
+        ? latestRun
+        : undefined;
     const queueBehindRun =
-      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? usageLimitedRun;
+      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? usageLimitedRun ?? stoppedRun;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
@@ -9638,6 +9672,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(worktreeMissingRun !== undefined ||
         steerFollowUpSource?.status === "cancelled" ||
         keepsStoppedReport ||
+        stoppedRun !== undefined ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !wakeSkipsHold &&
@@ -15613,7 +15648,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 })).subagents
           ).some((task) => task.origin === "app_owned"))
       ) {
-        return;
+        return [];
       }
       // Stop can clear an existing delivery or cancel its wake. It never reserves a new one.
       const delivery = parentRun.delegatedCompletion?.delivery;
@@ -15645,13 +15680,84 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const pending = (yield* Ref.get(events)).filter(
         (event) => event.threadId === command.threadId,
       );
-      yield* disposeDelegatedCompletionCohort({
+      return yield* disposeDelegatedCompletionCohort({
         ...input,
+        keepsFinished: input.interruptedWakeTaskIds === undefined,
         projection: pending.reduce(applyToProjection, base),
         disposition: "stopped",
       });
     },
   );
+
+  /**
+   * AIV-1004: what sub-sessions had finished by a Stop goes into one report, however many turns had asked for it, as
+   * if the last of them had. Once the Stop is written the report goes into the queue, held.
+   */
+  const aivaReportFinished = Effect.fnUntraced(function* (input: {
+    readonly command: OrchestrationV2ServerCommand;
+    readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
+    readonly threadId: ThreadId;
+    readonly finished: ReadonlyArray<OrchestrationV2Subagent>;
+    readonly now: DateTime.Utc;
+  }) {
+    const asked = new Set(input.finished.map((task) => task.runId));
+    const host = (yield* Ref.get(input.events))
+      .flatMap((event) =>
+        event.type === "run.updated" &&
+        event.payload.delegatedCompletion?.disposition === "stopped" &&
+        asked.has(event.payload.id)
+          ? [event.payload]
+          : [],
+      )
+      .reduce<OrchestrationV2Run | undefined>(
+        (last, run) => (last === undefined || run.ordinal >= last.ordinal ? run : last),
+        undefined,
+      );
+    const cohort = host?.delegatedCompletion;
+    if (host === undefined || cohort === undefined) return;
+    const messageId = yield* idAllocator.allocate
+      .message({
+        threadId: input.threadId,
+        ordinal:
+          (yield* projectionStore
+            .getMessageCount(input.threadId)
+            .pipe(mapDispatchError(input.command))) + 1,
+      })
+      .pipe(mapDispatchError(input.command));
+    const emitEvent = emit(input.events, input.command);
+    const at = { threadId: input.threadId, runId: host.id, occurredAt: input.now };
+    for (const task of input.finished)
+      yield* emitEvent({
+        ...at,
+        type: "subagent.updated",
+        nodeId: task.id,
+        driver: task.driver,
+        providerInstanceId: task.providerInstanceId,
+        payload: {
+          ...task,
+          runId: host.id,
+          completionDelivery: { state: "claimed", observedByRunId: null },
+          updatedAt: input.now,
+        },
+      });
+    yield* emitEvent({
+      ...at,
+      type: "run.updated",
+      providerInstanceId: host.providerInstanceId,
+      payload: {
+        ...host,
+        delegatedCompletion: {
+          ...cohort,
+          nextGeneration: cohort.nextGeneration + 1,
+          delivery: {
+            generation: cohort.nextGeneration,
+            messageId,
+            taskIds: input.finished.map((task) => task.id),
+          },
+        },
+      },
+    });
+  });
 
   const holdStoppedThread = Effect.fn("Orchestrator.holdStoppedThread")(function* (input: {
     readonly command: Extract<
@@ -15786,15 +15892,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     // Each disposal reads the events the ones before it wrote.
+    const finished: Array<OrchestrationV2Subagent> = [];
     for (const parentRunId of cohortRunIds) {
-      yield* disposeStoppedCompletionCohort({
-        command: input.command,
-        events: input.events,
-        projection: input.projection,
-        parentRunId,
-        now: input.now,
-      });
+      finished.push(
+        ...(yield* disposeStoppedCompletionCohort({
+          command: input.command,
+          events: input.events,
+          projection: input.projection,
+          parentRunId,
+          now: input.now,
+        })),
+      );
     }
+    yield* aivaReportFinished({ ...input, threadId: thread.id, finished });
     yield* closePendingLinkRequests({ ...input, threadId: thread.id });
   });
 
@@ -17221,6 +17331,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly task: OrchestrationV2Subagent;
     readonly updatedTask: OrchestrationV2Subagent;
     readonly now: DateTime.Utc;
+    /** AIV-1004: its sub-session was done before the parent was stopped. */
+    readonly finishedByStop?: boolean;
   }) {
     const taskDelivery = input.updatedTask.completionDelivery;
     if (
@@ -17240,7 +17352,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       input.parentRun === undefined ||
       input.parentProjection.thread.archivedAt !== null ||
       input.parentProjection.thread.deletedAt !== null ||
-      (cohort !== undefined && cohort.disposition !== "open")
+      (cohort !== undefined && cohort.disposition !== "open" && input.finishedByStop !== true)
     ) {
       return {
         task: {
@@ -17366,7 +17478,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const nextCohort = {
       ...cohort,
-      disposition: "open" as const,
+      disposition: input.finishedByStop === true ? ("stopped" as const) : ("open" as const),
       nextGeneration: generation + 1,
       delivery: {
         generation,
@@ -17724,8 +17836,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentTurnItem = parentTask.turnItems.find(
         (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
       );
+      const finishedByStop =
+        aivaReportsJoin() &&
+        task.completionDelivery?.state === "disposed" &&
+        parentRun?.delegatedCompletion?.disposition === "stopped" &&
+        childRun.status === "completed" &&
+        // With all it had left going: that shows in its provider thread and its own sub-sessions.
+        [
+          childRun.completedAt,
+          ...childControls.providerThreads.map((thread) => thread.updatedAt),
+          ...childControls.subagents.map((own) => own.completedAt),
+        ].every((at) => at != null && !DateTime.isGreaterThan(at, task.updatedAt));
       const updatedTask: OrchestrationV2Subagent = {
         ...task,
+        ...(finishedByStop
+          ? { completionDelivery: { state: "pending" as const, observedByRunId: null } }
+          : {}),
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
         result: aivaResultText(
@@ -17756,6 +17882,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task,
         updatedTask,
         now,
+        finishedByStop,
       });
       const resultTransferId = yield* idAllocator.allocate.contextTransfer({
         sourceThreadId: childThreadId,
@@ -19142,6 +19269,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
     }
+    // AIV-1004: what a Stop kept for a report goes into the queue, held.
+    if (command.type === "thread.stop" || command.type === "run.interrupt")
+      for (const { event } of committed.storedEvents)
+        if (
+          event.type === "run.updated" &&
+          event.payload.delegatedCompletion?.disposition === "stopped" &&
+          event.payload.delegatedCompletion.delivery !== null
+        )
+          yield* mapDispatchError(command)(
+            offerDelegatedCompletionDelivery(command.threadId, event.payload.id),
+          );
     if (
       command.type === "delegated_task.wake-policy" ||
       command.type === "delegated_task.remote.complete" ||

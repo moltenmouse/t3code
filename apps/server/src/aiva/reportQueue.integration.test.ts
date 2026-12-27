@@ -6,7 +6,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { afterAll, assert, beforeAll, it } from "@effect/vitest";
-import { RunId } from "@t3tools/contracts";
+import { MessageId, RunId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -67,6 +68,20 @@ const reported = (world: World, text: string) =>
       Effect.map((all) => all.some(({ message }) => message.text.includes(text))),
     ),
   );
+
+/** Whether no turn of the parent's runs, and its reports are held. */
+const stopped = (world: World) =>
+  world
+    .read(world.parent)
+    .pipe(
+      Effect.map(({ runs }) =>
+        runs.every((run) =>
+          run.status === "queued"
+            ? run.queueHeld === true
+            : run.status !== "starting" && run.status !== "running",
+        ),
+      ),
+    );
 
 it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices: true })(
   "a busy parent",
@@ -999,6 +1014,179 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect.each(["queued", "just in", "queued, and another just in"] as const)(
+      "keeps the results that were there at a Stop, and only those, for after the next turn (%s)",
+      (report) =>
+        Effect.gen(function* () {
+          const world = yield* working(`stop-${report.replaceAll(/\W+/g, "-")}`, [
+            "ann",
+            "bob",
+            "cyd",
+          ]);
+          const [ann, bob, cyd] = world.children;
+          const ask = (child: typeof ann) =>
+            world
+              .send(child!.threadId, "parent", "Take your time.")
+              .pipe(Effect.tap((run) => world.play(run, "running")));
+          const anns = yield* ask(ann);
+          const bobs = yield* ask(bob);
+          const cyds = yield* ask(cyd);
+          const results = report === "queued" ? ["Ann is done."] : ["Ann is done.", "Bob is done."];
+          yield* world.play(anns, "completed", "Ann is done.");
+          if (report !== "just in") yield* reported(world, "Ann is done.");
+          if (results.length > 1) yield* world.play(bobs, "completed", "Bob is done.");
+          yield* world.orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: world.commandId(),
+            threadId: world.parent,
+          });
+          yield* world.play(world.turn, "interrupted");
+          if (results.length === 1) yield* world.play(bobs, "interrupted");
+          yield* world.play(cyds, "interrupted");
+          const waiting = world.waitingReports;
+          const texts = Effect.map(waiting, (all) => all.map(({ message }) => message.text).join());
+          yield* world.until(
+            "every result that was there waits",
+            texts.pipe(Effect.map((all) => results.every((result) => all.includes(result)))),
+          );
+          yield* world.stays("the session is stopped", stopped(world));
+          for (const result of results) assert.lengthOf((yield* texts).split(`${result}`), 2);
+          assert.notInclude(yield* texts, "Cyd");
+          assert.notInclude(yield* texts, "cyd");
+          // A person goes on, and the agent hears of it after that.
+          let last = yield* world.send(world.parent, "person", "Go on.");
+          yield* world.play(last, "running");
+          yield* world.play(last, "completed", "Went on.");
+          const heard: Array<string> = [];
+          while ((yield* waiting).length > 0) {
+            last = yield* world.nextStarted(last);
+            heard.push(yield* textOf(world, last));
+            yield* world.play(last, "running");
+            yield* world.play(last, "completed", "Read.");
+          }
+          for (const result of results) assert.include(heard.join(), result);
+          yield* world.until(
+            "the books are closed",
+            world
+              .read(world.parent)
+              .pipe(
+                Effect.map(
+                  ({ runs, subagents }) =>
+                    runs.every((run) => run.delegatedCompletion?.delivery == null) &&
+                    subagents.every((task) => task.completionDelivery?.state !== "claimed"),
+                ),
+              ),
+          );
+        }),
+    );
+
+    it.effect.each(["stays stopped", "is written to at once"] as const)(
+      "keeps a result whose report hadn't gone out at the Stop, if the session %s",
+      (then) =>
+        Effect.gen(function* () {
+          const world = yield* working(`unsent-${then.replaceAll(" ", "-")}`, ["ann"]);
+          const { runs, subagents } = yield* world.read(world.parent);
+          const task = subagents.find((row) => row.id === world.children[0]!.taskId)!;
+          const asked = runs.find((run) => run.id === task.runId)!;
+          const at = {
+            threadId: world.parent,
+            runId: asked.id,
+            occurredAt: yield* DateTime.now,
+          };
+          yield* world.write([
+            {
+              ...at,
+              type: "subagent.updated" as const,
+              payload: {
+                ...task,
+                result: "Ann is done.",
+                completionDelivery: { state: "claimed" as const, observedByRunId: null },
+              },
+            },
+            {
+              ...at,
+              type: "run.updated" as const,
+              payload: {
+                ...asked,
+                delegatedCompletion: {
+                  disposition: "open" as const,
+                  nextGeneration: 2,
+                  delivery: {
+                    generation: 1,
+                    messageId: MessageId.make(`message:${world.parent}:report`),
+                    taskIds: [task.id],
+                  },
+                },
+              },
+            },
+          ]);
+          yield* world.orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: world.commandId(),
+            threadId: world.parent,
+          });
+          yield* world.play(world.turn, "interrupted");
+          let last = world.turn;
+          if (then === "is written to at once") {
+            last = yield* world.send(world.parent, "person", "Go on.");
+            yield* world.play(last, "running");
+          }
+          yield* reported(world, "Ann is done.");
+          assert.lengthOf(yield* world.waitingReports, 1);
+          if (then === "stays stopped") {
+            yield* world.stays("the session is stopped", stopped(world));
+          } else {
+            yield* world.play(last, "completed", "Went on.");
+            assert.include(yield* textOf(world, yield* world.nextStarted(last)), "Ann is done.");
+          }
+        }),
+    );
+
+    it.effect(
+      "keeps a result whose report was written into the stopped turn but not handed over",
+      () =>
+        Effect.gen(function* () {
+          const world = yield* working("not-handed-over", ["ann"]);
+          const anns = yield* world.send(world.children[0]!.threadId, "parent", "Take your time.");
+          yield* world.play(anns, "running");
+          yield* world.play(world.turn, "completed", "Asked Ann.");
+          const turn = yield* world.send(world.parent, "person", "Go on.");
+          yield* world.play(turn, "running");
+          yield* world.open(turn);
+          yield* world.play(anns, "completed", "Ann is done.");
+          const written = world
+            .read(world.parent)
+            .pipe(
+              Effect.map(({ messages }) =>
+                messages.filter((row) => row.delegatedCompletion && row.runId === turn.id),
+              ),
+            );
+          yield* world.until(
+            "the report is in the turn",
+            written.pipe(Effect.map((all) => all.length === 1)),
+          );
+          yield* world.orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: world.commandId(),
+            threadId: world.parent,
+          });
+          yield* world.play(turn, "interrupted");
+          yield* reported(world, "Ann is done.");
+          // The worker gets to the one in the turn only now: it isn't given to anybody.
+          yield* world.deliver;
+          yield* world.stays("the session is stopped", stopped(world));
+          assert.lengthOf(yield* world.waitingReports, 1);
+          const next = yield* world.send(world.parent, "person", "Go on.");
+          yield* world.play(next, "running");
+          yield* world.play(next, "completed", "Went on.");
+          const reading = yield* world.nextStarted(next);
+          assert.include(yield* textOf(world, reading), "Ann is done.");
+          yield* world.play(reading, "running");
+          yield* world.play(reading, "completed", "Read.");
+          assert.lengthOf(yield* world.waitingReports, 0);
+        }),
+    );
+
     it.effect("still stops a task that no turn has any more, and only that", () =>
       Effect.gen(function* () {
         const world = yield* working("lost-task", ["ann", "bob"]);
@@ -1239,7 +1427,7 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
     );
 
     it.effect.each(["there", "stopped", "archived"] as const)(
-      "hears at start of a task an older t3 left open that way, unless it was stopped or archived (%s)",
+      "hears at start of a task an older t3 left open that way, unless it was archived; after a Stop that waits (%s)",
       (state) =>
         Effect.gen(function* () {
           const { world, tasks, reportsOf } = yield* twoInOne(`left-open-${state}`);
@@ -1285,12 +1473,17 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           yield* world.orchestrator.recoverDelegatedTasks;
           assert.equal((yield* now).status, "completed");
           assert.include((yield* now).result, "Both are built.");
-          const wakes = state === "there" ? 1 : 0;
+          const wakes = state === "archived" ? 0 : 1;
           yield* world.until(
             "the parent is told",
             reportsOf(task.id).pipe(Effect.map((all) => all.length === told + wakes)),
           );
           if (wakes === 0) assert.equal((yield* now).completionDelivery?.state, "disposed");
+          if (state === "stopped")
+            assert.deepEqual(
+              (yield* world.waitingReports).map(({ run }) => run.queueHeld),
+              [true],
+            );
           // Once only.
           yield* world.orchestrator.recoverDelegatedTasks;
           yield* world.deliver;

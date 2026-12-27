@@ -24,6 +24,12 @@ export const aivaKeepsStoppedReport = (
   enabled: boolean = enabledNow(),
 ): boolean => enabled && message.delegatedCompletion !== undefined;
 
+/** AIV-1004: whether a turn's report still goes out: a Stop closes its books, but keeps what was finished. */
+export const aivaStillReports = (
+  cohort: OrchestrationV2Run["delegatedCompletion"],
+  enabled: boolean = enabledNow(),
+): boolean => cohort?.disposition === "open" || (enabled && cohort?.disposition === "stopped");
+
 /** The request id of an MCP `t3_thread_send`, from its message id (`message:mcp:<namespace>:thread-send:<key>`). */
 function sendKey(id: MessageId | undefined): string | undefined {
   const parts = id?.split(":");

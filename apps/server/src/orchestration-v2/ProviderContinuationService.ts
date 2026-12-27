@@ -15,6 +15,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { aivaStillReports } from "../aiva/reportQueue.ts";
 import { isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
@@ -38,7 +39,7 @@ function currentDelegatedCompletionDelivery(
     (message) => message.id === completion.messageId,
   );
   if (
-    sourceRun?.delegatedCompletion?.disposition !== "open" ||
+    !aivaStillReports(sourceRun?.delegatedCompletion) ||
     delivery === null ||
     delivery === undefined ||
     delivery.generation !== completion.generation ||

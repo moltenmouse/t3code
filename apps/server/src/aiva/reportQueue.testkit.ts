@@ -705,6 +705,15 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
       return yield* Effect.die(new Error(`didn't happen: ${what}`));
     });
 
+  /** That it stays so while t3's reactions, which run beside the test, have time to change it. */
+  const stays = <E, R>(what: string, holds: Effect.Effect<boolean, E, R>) =>
+    Effect.gen(function* () {
+      for (let looks = 0; looks < 10; looks += 1) {
+        if (!(yield* holds)) return yield* Effect.die(new Error(`didn't stay so: ${what}`));
+        yield* Effect.sleep("20 millis");
+      }
+    });
+
   /** A session's reports waiting in its queue, oldest first. */
   const reportsWaitingIn = (threadId: ThreadId) =>
     read(threadId).pipe(
@@ -909,6 +918,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     seedRun,
     send,
     steer,
+    stays,
     stopped,
     switchAgent,
     unread,

@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { aivaKeepsStoppedReport } from "../aiva/reportQueue.ts";
+import { aivaKeepsStoppedReport, aivaStillReports } from "../aiva/reportQueue.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -431,8 +431,8 @@ export const layer: Layer.Layer<
               (run) => run.id === ownership.parentRunId,
             )?.delegatedCompletion;
             if (
-              cohort?.disposition !== "open" ||
-              cohort.delivery?.messageId !== input.messageId ||
+              !aivaStillReports(cohort) ||
+              cohort?.delivery?.messageId !== input.messageId ||
               cohort.delivery.generation !== ownership.generation ||
               cohort.delivery.taskIds.length === 0
             )

@@ -120,10 +120,14 @@ it.layer(layer, { excludeTestServices: true })("a Stop", (it) => {
           runs.filter((run) => run.delegatedCompletion?.disposition === "stopped"),
           turns,
         );
-        assert.deepEqual(
-          subagents.filter((task) => task.completionDelivery?.state === "disposed").length,
-          turns * 2,
-        );
+        const inState = (state: string) =>
+          subagents.filter((task) => task.completionDelivery?.state === state).map(({ id }) => id);
+        assert.lengthOf(inState("disposed"), turns);
+        // What was finished waits for one report, however many turns had asked for it (AIV-1004).
+        const reports = runs.flatMap((run) => run.delegatedCompletion?.delivery ?? []);
+        assert.lengthOf(reports, 1);
+        assert.lengthOf(inState("claimed"), turns);
+        assert.sameMembers([...reports[0]!.taskIds], inState("claimed"));
         assert.equal(runs.find((run) => run.id === world.running.id)?.status, "interrupted");
       }
       assert.isAbove(reads[0]!, 0);
