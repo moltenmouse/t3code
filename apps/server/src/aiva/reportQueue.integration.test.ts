@@ -372,6 +372,48 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect("is told a result once, though the report it reads is sent again", () =>
+      Effect.gen(function* () {
+        const world = yield* working("told-once", ["ann", "bob"]);
+        const [ann, bob] = world.children;
+        yield* turnOf(world, ann!.threadId, "parent", "Ann is done.");
+        yield* reported(world, "Ann is done.");
+        yield* world.play(world.turn, "completed", "Over to the report.");
+        const reading = yield* world.nextStarted(world.turn);
+        yield* world.play(reading, "running");
+        yield* turnOf(world, bob!.threadId, "parent", "Bob is done.");
+        yield* reported(world, "Bob is done.");
+        // Ann's report was first written into the turn before, which ended. T3 gave it this turn, and now the
+        // worker, which had yet to hear that the turn didn't take it, sends it as well.
+        const before = yield* world.read(world.parent);
+        const report = before.messages.find((row) => row.id === reading.userMessageId)!;
+        yield* world.orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: world.commandId(),
+          threadId: world.parent,
+          messageId: report.id,
+          text: report.text,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: report.createdBy,
+          creationSource: report.creationSource,
+          delegatedCompletion: report.delegatedCompletion!,
+        });
+        const waiting = yield* world.waitingReports;
+        assert.lengthOf(waiting, 1);
+        assert.include(waiting[0]!.message.text, "Bob is done.");
+        assert.notInclude(waiting[0]!.message.text, "Ann is done.");
+        assert.lengthOf((yield* world.read(world.parent)).runs, before.runs.length);
+        yield* world.play(reading, "completed", "Read.");
+        yield* world.play(yield* world.nextStarted(reading), "running");
+        const { subagents } = yield* world.read(world.parent);
+        assert.deepEqual(
+          subagents.filter((task) => task.result === "Ann is done.").map((task) => task.runId),
+          [world.turn.id],
+        );
+      }),
+    );
+
     it.effect("wakes for the report that waited behind a turn that failed", () =>
       Effect.gen(function* () {
         const world = yield* working("held", ["ann", "bob"]);
