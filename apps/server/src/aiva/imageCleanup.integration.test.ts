@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off -- the tools work on files and a database outside the Effect runtime.
 // P56 (AIV-1002): the two clean-ups, on a database t3's own migrations made and records shaped as Claude's.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
@@ -309,10 +310,23 @@ const record = [
   { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "né ✓" }] } },
 ];
 
+/** A session's id as Claude Code has them, from its name in a test. */
+const idOf = (name: string) => {
+  const hex = NodeCrypto.createHash("sha256").update(name).digest("hex");
+  return `${hex.slice(0, 8)}-0000-4000-8000-${hex.slice(8, 20)}`;
+};
+
 const addSession = (
-  native: string,
-  options: { run?: string; session?: string; ranAt?: string; writtenAt?: string } = {},
+  name: string,
+  options: {
+    run?: string;
+    session?: string;
+    sessionAt?: string;
+    ranAt?: string;
+    writtenAt?: string;
+  } = {},
 ) => {
+  const native = idOf(name);
   const thread = `thread:${native}`;
   addThread(thread);
   db.prepare(`
@@ -325,16 +339,21 @@ const addSession = (
   `).run(native, thread, options.run ?? "completed", LONG_AGO, options.ranAt ?? LONG_AGO);
   db.prepare(`
     INSERT INTO orchestration_v2_projection_provider_sessions (provider_session_id, provider, status,
-      updated_at, payload_json) VALUES (?, 'claudeAgent', ?, '', '{}')
-  `).run(native, options.session ?? "stopped");
+      updated_at, payload_json) VALUES (?, 'claudeAgent', ?, ?, '{}')
+  `).run(native, options.session ?? "stopped", options.sessionAt ?? LONG_AGO);
   db.prepare("INSERT INTO orchestration_v2_projection_provider_session_bindings VALUES (?, ?)").run(
     native,
     thread,
   );
-  return addRecord(`${native}.jsonl`, options.writtenAt);
+  return addRecord(name, options.writtenAt);
 };
-const addRecord = (name: string, writtenAt = LONG_AGO, text = record.map(line).join("")) => {
-  const path = NodePath.join(root, "claude/projects/-work", name);
+const addRecord = (
+  name: string,
+  writtenAt = LONG_AGO,
+  text = record.map(line).join(""),
+  below = "",
+) => {
+  const path = NodePath.join(root, "claude/projects/-work", `${idOf(name)}${below}.jsonl`);
   NodeFS.mkdirSync(NodePath.dirname(path), { recursive: true });
   NodeFS.writeFileSync(path, text);
   NodeFS.utimesSync(path, new Date(writtenAt), new Date(writtenAt));
@@ -353,7 +372,7 @@ const text = (path: string) => NodeFS.readFileSync(path, "utf8");
 
 test("swaps the tools' pictures in a still session's records for a note", async () => {
   const path = addSession("still");
-  const subagent = addRecord("still/subagents/agent-1.jsonl");
+  const subagent = addRecord("still", undefined, undefined, "/subagents/agent-1");
   const original = text(path);
 
   const planned = await cleanRecords({ apply: false });
@@ -406,10 +425,10 @@ test("leaves a session at work, used lately, or not t3's", async () => {
   const kept = [
     addSession("running", { run: "running" }),
     addSession("queued", { run: "queued" }),
-    addSession("alive", { session: "ready" }),
+    addSession("waiting", { session: "waiting" }),
     addSession("today", { ranAt: now }),
     addSession("written", { writtenAt: now }),
-    addRecord("someone-elses.jsonl"),
+    addRecord("someone-elses"),
   ];
   const before = kept.map(text);
   const report = await cleanRecords();
@@ -420,10 +439,87 @@ test("leaves a session at work, used lately, or not t3's", async () => {
   assert.equal(report.left["not t3's"].files, 1);
 });
 
+/** The module itself, whose functions can be stood in for. */
+const NodeFSDefault = (NodeFS as unknown as { default: typeof NodeFS }).default;
+
+/** Runs `body` with some of `node:fs` stood in for. */
+const withFs = async (stand: Partial<typeof NodeFS>, body: () => Promise<void>) => {
+  const real = Object.fromEntries(
+    Object.keys(stand).map((name) => [name, NodeFSDefault[name as keyof typeof NodeFS]]),
+  );
+  Object.assign(NodeFSDefault, stand);
+  NodeModule.syncBuiltinESMExports();
+  try {
+    await body();
+  } finally {
+    Object.assign(NodeFSDefault, real);
+    NodeModule.syncBuiltinESMExports();
+  }
+};
+
+/** A process as t3 starts Claude for a session; stopped by `kill`. */
+const startClaude = (name: string) =>
+  NodeChildProcess.spawn(process.execPath, [
+    "-e",
+    "setInterval(() => {}, 1000)",
+    "--",
+    `--resume=${idOf(name)}`,
+  ]);
+
+test("cleans a session t3 let go but still has as ready, not one whose Claude is alive", async () => {
+  const released = addSession("released", { session: "ready" });
+  const alive = addSession("alive", { session: "ready" });
+  const claude = startClaude("alive");
+  const ended = new Promise((resolve) => claude.once("exit", resolve));
+  try {
+    const report = await cleanRecords();
+    assert.include(report, { withImages: 1 });
+    assert.equal(report.left["at work"].files, 1);
+    assert.include(text(released), REMOVED_IMAGE_NOTE);
+    assert.notInclude(text(alive), REMOVED_IMAGE_NOTE);
+  } finally {
+    claude.kill();
+    await ended;
+  }
+  assert.include(await cleanRecords(), { withImages: 1 });
+  assert.include(text(alive), REMOVED_IMAGE_NOTE);
+});
+
+test("leaves a session ready within the time t3 keeps an idle Claude", async () => {
+  vi.setSystemTime(new Date("2026-12-20T12:00:00.000Z"));
+  addSession("lately", { session: "ready", sessionAt: "2026-12-20T08:01:00.000Z" });
+  addSession("before", { session: "ready", sessionAt: "2026-12-20T07:59:00.000Z" });
+  const report = await cleanRecords({ idleDays: 0 });
+  assert.include(report, { withImages: 1 });
+  assert.equal(report.left["at work"].files, 1);
+});
+
+test("leaves a session whose Claude starts just before the swap", async () => {
+  const path = addSession("starting", { session: "ready" });
+  let asked = 0;
+  let claude: NodeChildProcess.ChildProcess | undefined;
+  const { readdirSync } = NodeFSDefault;
+  await withFs(
+    {
+      // The second look at the processes is the one before the swap.
+      readdirSync: ((folder: string, options: never) => {
+        if (folder === "/proc" && (asked += 1) === 2) claude = startClaude("starting");
+        return readdirSync(folder, options);
+      }) as never,
+    },
+    async () => {
+      const report = await cleanRecords();
+      assert.equal(report.left["changed meanwhile"].files, 1);
+    },
+  );
+  claude?.kill();
+  assert.notInclude(text(path), REMOVED_IMAGE_NOTE);
+});
+
 test("keeps an unfinished last line and lines longer than a read as they are", async () => {
   const long = line({ type: "assistant", message: { content: "y".repeat(20 * 1024 * 1024) } });
   addSession("long");
-  const path = addRecord("long.jsonl", LONG_AGO, `${long}${line(record[2])}{"type":"us`);
+  const path = addRecord("long", LONG_AGO, `${long}${line(record[2])}{"type":"us`);
   assert.include(await cleanRecords(), { withImages: 1, images: 1 });
   const after = text(path);
   assert.isTrue(after.startsWith(long));
@@ -481,24 +577,6 @@ test("stops between Claude's records when asked, and clears what a killed run le
   assert.isFalse(NodeFS.existsSync(leftover));
   assert.isTrue(NodeFS.existsSync(inUse));
 });
-
-/** The module itself, whose functions can be stood in for. */
-const NodeFSDefault = (NodeFS as unknown as { default: typeof NodeFS }).default;
-
-/** Runs `body` with some of `node:fs` stood in for. */
-const withFs = async (stand: Partial<typeof NodeFS>, body: () => Promise<void>) => {
-  const real = Object.fromEntries(
-    Object.keys(stand).map((name) => [name, NodeFSDefault[name as keyof typeof NodeFS]]),
-  );
-  Object.assign(NodeFSDefault, stand);
-  NodeModule.syncBuiltinESMExports();
-  try {
-    await body();
-  } finally {
-    Object.assign(NodeFSDefault, real);
-    NodeModule.syncBuiltinESMExports();
-  }
-};
 
 test("leaves a record written while t3 is asked about its session", async () => {
   const path = addSession("busy");
@@ -565,7 +643,7 @@ test("swaps them in the messages Claude Code logged as sent, too", async () => {
     },
   };
   addSession("steered");
-  const path = addRecord("steered.jsonl", LONG_AGO, line(record[2]) + line(sent));
+  const path = addRecord("steered", LONG_AGO, line(record[2]) + line(sent));
   assert.include(await cleanRecords(), { withImages: 1, images: 2 });
   assert.deepEqual(JSON.parse(text(path).trimEnd().split("\n")[1]!), {
     ...sent,

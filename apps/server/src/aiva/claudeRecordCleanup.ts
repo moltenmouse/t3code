@@ -4,6 +4,7 @@
  * which keep each one twice and send them all again on resume. Only for t3's sessions at rest, looked up
  * again before each swap. Pictures a person sent stay: the agent couldn't open those again.
  */
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -14,6 +15,8 @@ import { breather, freeBytes } from "./imageCleanup.ts";
 export const REMOVED_IMAGE_NOTE =
   "[Picture removed to save space. Open the file or take the screenshot again to see it.]";
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** The longest t3 keeps an idle, silent Claude (`DEFAULT_MAX_IDLE_PIN_MS` in ProviderSessionManager). */
+const IDLE_PROCESS_MS = 4 * 60 * 60 * 1000;
 const READ_BYTES = 8 * 1024 * 1024;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -72,8 +75,29 @@ function withoutToolImages(line: string): {
 /** Whether t3 lets this native session be touched, and if not, why. */
 export type SessionState = "still" | "at work" | "used lately" | "not t3's";
 
+/** The command lines of every process now, or null where they can't be read. */
+function commandLines(): string | null {
+  if (NodeFS.existsSync("/proc/self/cmdline"))
+    return NodeFS.readdirSync("/proc")
+      .filter((name) => /^\d+$/.test(name))
+      .map((pid) => {
+        try {
+          return NodeFS.readFileSync(`/proc/${pid}/cmdline`, "latin1");
+        } catch {
+          return ""; // It ended meanwhile.
+        }
+      })
+      .join("\n");
+  const listed = NodeChildProcess.spawnSync("ps", ["-axww", "-o", "command="], {
+    encoding: "latin1",
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  return listed.status === 0 ? listed.stdout : null;
+}
+
 /** What t3 knows of its native sessions now: whose they are, then what each of those threads is doing. */
 function readSessionStates(db: NodeSqlite.DatabaseSync, idleSince: number) {
+  let processes = { text: commandLines(), at: Date.now() };
   const threads = new Map<string, Set<string>>();
   for (const { native, thread } of db
     .prepare(`
@@ -90,24 +114,37 @@ function readSessionStates(db: NodeSqlite.DatabaseSync, idleSince: number) {
     else named.add(thread);
   }
   const work = db.prepare(`
+    WITH session AS (SELECT status, updated_at FROM orchestration_v2_projection_provider_sessions
+      WHERE thread_id = ?1 OR provider_session_id IN (
+        SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
+        WHERE thread_id = ?1))
     SELECT
       EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1
         AND status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
-      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_sessions AS session
-        WHERE session.status NOT IN ('stopped', 'error') AND (session.thread_id = ?1
-          OR session.provider_session_id IN (
-            SELECT provider_session_id FROM orchestration_v2_projection_provider_session_bindings
-            WHERE thread_id = ?1))) AS busy,
+      OR EXISTS (SELECT 1 FROM session WHERE status NOT IN ('stopped', 'error', 'ready')) AS busy,
+      (SELECT MAX(updated_at) FROM session WHERE status = 'ready') AS ready,
       (SELECT MAX(COALESCE(completed_at, requested_at)) FROM orchestration_v2_projection_runs
         WHERE thread_id = ?1) AS last
   `);
   return (nativeId: string): SessionState => {
     const named = threads.get(nativeId);
     if (named === undefined) return "not t3's";
+    if (Date.now() - processes.at > 1_000) processes = { text: commandLines(), at: Date.now() };
+    // t3 starts Claude with `--session-id` or `--resume`: alive, it names its session.
+    if (processes.text?.includes(nativeId)) return "at work";
     let state: SessionState = "still";
     for (const thread of named) {
-      const { busy, last } = work.get(thread) as { busy: number; last: string | null };
+      const { busy, ready, last } = work.get(thread) as {
+        busy: number;
+        ready: string | null;
+        last: string | null;
+      };
       if (busy === 1) return "at work";
+      // A session whose idle Claude t3 let go can stay `ready`: with no process it's at rest, once it's
+      // older than t3 keeps an idle one. Where processes can't be seen, `ready` counts as at work.
+      const seen = Math.max(Date.parse(ready ?? "") || 0, Date.parse(last ?? "") || 0);
+      if (ready !== null && (processes.text === null || Date.now() - seen < IDLE_PROCESS_MS))
+        return "at work";
       if (last !== null && Date.parse(last) > idleSince) state = "used lately";
     }
     return state;
