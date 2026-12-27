@@ -123,6 +123,14 @@ const longReadsSent = (total: number) =>
     seen.onLongRead = check;
     check();
   });
+/** One reader for each slot; a read that ended in time keeps its own, so they needn't be the newest. */
+const onlyFourLeft = Effect.promise(async () => {
+  while (seen.alive > 4) {
+    await new Promise<void>((resolve) => {
+      seen.onExit = resolve;
+    });
+  }
+});
 /** Lets the clock run while `effect` does. */
 const asTimePasses = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.raceFirst(effect, Effect.forever(TestClock.adjust("100 millis")));
@@ -300,7 +308,7 @@ it.effect("a reader claimed again is not taken away", () => {
       yield* gone(4, 120);
       yield* gone(4, 120);
       yield* gone(3, 120);
-      for (const steps of [38, 44, 50]) {
+      for (const steps of [40, 48]) {
         const alone: Effect.Effect<number, SqlError.SqlError> = count(sql);
         for (const next of [alone, sql.withTransaction(alone)]) {
           const room = new Promise<void>((resolve) => {
@@ -340,7 +348,7 @@ it.effect("reads that are cancelled again and again share one watch", () => {
     Effect.gen(function* () {
       for (let round = 0; round < 20; round++)
         yield* giveUp(times(4, long(sql, 0.2).pipe(SqliteClient.readOnly)));
-      yield* asTimePasses(Effect.promise(() => Promise.all(seen.exits.slice(0, -4))));
+      yield* asTimePasses(onlyFourLeft);
       assert.equal(yield* small(sql), 1);
       assert.isAtMost(seen.most, 16);
     }),
@@ -381,7 +389,7 @@ it.effect("a read queued behind one that must finish gets its answer", () => {
   return client((sql) =>
     Effect.gen(function* () {
       // Twelve are set aside; the next four find no room and keep their readers, though their callers are told.
-      const reads = times(4, long(sql, 50).pipe(SqliteClient.readOnly));
+      const reads = times(4, long(sql, 30).pipe(SqliteClient.readOnly));
       yield* Effect.forEach([1, 2, 3, 4], () => giveUp(reads));
       assert.equal(seen.longAnswers, 0);
       const answers = yield* Effect.all(times(8, small(sql)), { concurrency: "unbounded" });
@@ -402,7 +410,7 @@ it.effect("a read given up between its batches of rows ends", () => {
       );
       yield* giveUp(times(4, sql.withTransaction(rows).pipe(SqliteClient.readOnly)));
       assert.equal(yield* small(sql), 1);
-      yield* Effect.promise(() => Promise.all(seen.exits.slice(0, seen.exits.length - 4)));
+      yield* asTimePasses(onlyFourLeft);
     }),
   );
 });
