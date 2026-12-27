@@ -2364,15 +2364,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (queued.length === 0 || thread.lineage.relationshipToParent === "subagent") return false;
     const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
       messageRoles: ["user"],
-      messageIds: queued.map((run) => run.userMessageId),
+      messageIds: [messageId, ...queued.map((run) => run.userMessageId)],
     });
     const waiting = messages.filter(
       (message) => message.delegatedCompletion !== undefined && message.id !== messageId,
     );
     if (waiting.length === 0) return false;
     const { runs: owners } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
-      runIds: [parentRunId, ...waiting.map((message) => message.delegatedCompletion!.parentRunId)],
+      runIds: [
+        parentRunId,
+        ...waiting.map((message) => message.delegatedCompletion!.parentRunId),
+        ...messages.flatMap((message) =>
+          message.id === messageId && message.runId !== null ? [message.runId] : [],
+        ),
+      ],
     });
+    // AIV-1010: sent again, though it has a turn of its own, which tells of its tasks: nothing is left to do.
+    if (owners.some((run) => run.userMessageId === messageId)) return true;
     const owner = owners.find((run) => run.id === parentRunId);
     const own = owner?.delegatedCompletion;
     if (owner === undefined || own?.delivery?.messageId !== messageId) return false;
