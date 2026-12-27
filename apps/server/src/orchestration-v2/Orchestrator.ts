@@ -253,6 +253,7 @@ import { aivaHandoffBoundary } from "../aiva/contextResetBoundary.ts";
 import { linkedChildLineage } from "../aiva/linkedChild.ts";
 import { leftTask, PARENT_SET_TASK_RESULT, parentSetLineage } from "../aiva/parentSet.ts";
 import {
+  aivaKeepsStoppedReport,
   aivaReportsJoin,
   aivaReportText,
   aivaResultText,
@@ -4259,6 +4260,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
         ),
       );
+    }
+  });
+
+  /**
+   * aiva P57: a report written into a turn and not read when that was stopped is queued again, held as what others
+   * had queued is at a Stop: until another turn has run.
+   */
+  const aivaKeepUnreadReports = Effect.fn("Orchestrator.aivaKeepUnreadReports")(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+  ) {
+    if (!aivaReportsJoin() || !(yield* projectionStore.hasRunInterruptRequest(threadId, run.id)))
+      return;
+    const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+      turnItemTypes: ["notification"],
+      turnItemStatuses: ["cancelled"],
+      turnItemRunIds: [run.id],
+    });
+    if (turnItems.length === 0) return;
+    const unread = new Set(turnItems.map((item) => item.id));
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageRunIds: [run.id],
+      messageRoles: ["user"],
+    });
+    for (const message of messages) {
+      if (
+        !aivaKeepsStoppedReport(message) ||
+        !unread.has(idAllocator.derive.userTurnItem({ messageId: message.id }))
+      )
+        continue;
+      yield* dispatchWithReceiptEffect({
+        type: "message.dispatch",
+        commandId: CommandId.make(`command:unread-steer:${run.id}:${message.id}`),
+        threadId,
+        messageId: message.id,
+        steerFollowUpOfRunId: run.id,
+        modelSelection: run.modelSelection,
+        text: message.text,
+        attachments: message.attachments,
+        delegatedCompletion: message.delegatedCompletion!,
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: message.createdBy,
+        creationSource: message.creationSource,
+      });
     }
   });
 
@@ -8451,6 +8496,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    // aiva P57: a report a Stop left unread is the one message that waits on after it.
+    let keepsStoppedReport = false;
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
       if (
@@ -8461,7 +8508,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        (yield* stopReachedRun(command, command.threadId, source.id))
+        ((yield* stopReachedRun(command, command.threadId, source.id)) &&
+          !(keepsStoppedReport = aivaKeepsStoppedReport(command)))
       ) {
         yield* emit(
           events,
@@ -8962,9 +9010,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = projection.runs.find(
         (candidate) => candidate.id === requestedCompletion.parentRunId,
       );
-      const delivery = parentRun?.delegatedCompletion?.delivery;
+      // aiva P57: the Stop closed the books of the turn that asked; the report itself still counts.
+      const delivery = keepsStoppedReport
+        ? { ...requestedCompletion, messageId: command.messageId }
+        : parentRun?.delegatedCompletion?.delivery;
       if (
-        parentRun?.delegatedCompletion?.disposition !== "open" ||
+        (!keepsStoppedReport && parentRun?.delegatedCompletion?.disposition !== "open") ||
         delivery === null ||
         delivery === undefined ||
         delivery.generation !== requestedCompletion.generation ||
@@ -9099,7 +9150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const dispatchText =
       command.manualContinuationOfRunId !== undefined
         ? ""
-        : delegatedCompletion === undefined
+        : delegatedCompletion === undefined || keepsStoppedReport
           ? command.text
           : delegatedCompletionWakeDetail(delegatedCompletion.taskIds, projection.subagents);
     const sourcePlanProjection =
@@ -9484,6 +9535,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
         steerFollowUpSource?.status === "cancelled" ||
+        keepsStoppedReport ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !wakeSkipsHold &&
@@ -19198,6 +19250,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ).pipe(
               Effect.andThen(
                 requeueUnreadSteers(threadId, [run.id]).pipe(
+                  Effect.andThen(aivaKeepUnreadReports(threadId, run)),
                   Effect.catchCause((cause) =>
                     Effect.logWarning("Failed to read unread steers", { threadId, cause }),
                   ),
