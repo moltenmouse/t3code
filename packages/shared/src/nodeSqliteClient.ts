@@ -373,6 +373,10 @@ interface ReaderPool {
   unavailable: boolean;
   finishing: number;
 }
+interface ReaderSlot {
+  /** By one read or transaction, from before it asks for the reader until it has no more use for it. */
+  claimed: boolean;
+}
 
 // Bind transactions to one worker; fail after its exit instead of resuming outside the transaction on a replacement.
 const makeWorkerConnection = Effect.fnUntraced(function* (options: {
@@ -380,7 +384,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
   readonly onReply?: () => void;
-  readonly pool?: ReaderPool;
+  readonly shared?: { readonly pool: ReaderPool; readonly slot: ReaderSlot };
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
@@ -416,12 +420,18 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     });
     let stoppedMessage: string | undefined;
     let inTransaction = false;
-    /** Reads whose caller has gone, and what to tell it when they are over or set aside. */
+    /** Reads whose caller has gone, each with what lets that caller leave. */
     const givenUp = new Map<number, () => void>();
+    /** Whether the slot is held only until such a caller has left. */
+    let leaving = false;
+    let watching = false;
+    let givenUpSinceCheck = false;
     const pending = new Map<
       number,
       {
-        /** Something other than the end of a read needs the answer. */
+        readonly begins: boolean;
+        readonly closes: boolean;
+        /** Whether someone needs the answer, other than to be done with the reader. */
         readonly awaited: boolean;
         readonly endsTransaction: boolean;
         readonly received: Int32Array;
@@ -442,34 +452,40 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         );
       }
       pending.clear();
-      for (const over of givenUp.values()) over();
+      for (const leave of givenUp.values()) leave();
       givenUp.clear();
     };
-    /** Whether that is settled; if not, the pool has no room for one more yet. */
-    const setAside = (pool: ReaderPool) => {
-      // A transaction that uses the worker by now goes on with it.
-      if (givenUp.size === 0 || inTransaction) return true;
-      // Whoever queued behind it needs this worker's answer, so it stays.
+    /** Whether nobody has a use for this worker any more, counting one that claimed it and hasn't asked for anything yet. */
+    const isLeft = (slot: ReaderSlot) => {
+      let closing = false;
       for (const [id, request] of pending) {
-        if (request.awaited && !givenUp.has(id)) return true;
+        if (request.awaited && !givenUp.has(id)) return false;
+        closing ||= request.closes;
       }
-      if (pool.finishing >= MAX_FINISHING_READERS) return false;
-      pool.finishing++;
-      stop(`${label} was still busy with a read that was given up`);
-      worker.unref();
-      void worker.terminate().finally(() => {
-        pool.finishing--;
-      });
-      return true;
+      return !slot.claimed || leaving || closing;
     };
-    const setAsideSoon = (pool: ReaderPool): Effect.Effect<void> =>
+    // One for each worker, for as long as it has a read that was given up. The check and what follows from it are one
+    // step, in which no other read can claim the slot.
+    const watch = (pool: ReaderPool, slot: ReaderSlot): Effect.Effect<void> =>
       Effect.sleep(GIVEN_UP_GRACE).pipe(
         Effect.andThen(
-          Effect.suspend(() =>
-            setAside(pool)
-              ? Effect.void
-              : Effect.asVoid(Effect.forkIn(setAsideSoon(pool), workerScope)),
-          ),
+          Effect.suspend(() => {
+            if (givenUp.size > 0 && !givenUpSinceCheck) {
+              if (isLeft(slot) && pool.finishing < MAX_FINISHING_READERS) {
+                pool.finishing++;
+                stop(`${label} was still busy with a read that was given up`);
+                worker.unref();
+                void worker.terminate().finally(() => {
+                  pool.finishing--;
+                });
+              }
+              for (const leave of givenUp.values()) leave();
+            }
+            givenUpSinceCheck = false;
+            if (givenUp.size > 0) return watch(pool, slot);
+            watching = false;
+            return Effect.void;
+          }),
         ),
       );
     worker.on("message", (reply: WorkerReply | WorkerStartup) => {
@@ -487,6 +503,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return;
       }
       pending.delete(reply.id);
+      if (request.begins && "error" in reply) inTransaction = false;
       givenUp.get(reply.id)?.();
       givenUp.delete(reply.id);
       if (pending.size === 0) worker.unref();
@@ -519,11 +536,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           const closes = closesTransaction(input.sql);
           // A nested read ends with this, and can't be interrupted in it: its given-up read would be waited for before
           // the outer transaction could end. Only later statements need it done, and they come after it.
-          const unawaited =
-            options.pool !== undefined && givenUp.size > 0 && rollsBackToSavepoint(input.sql);
-          if (/^\s*BEGIN\b/i.test(input.sql)) inTransaction = true;
+          const unawaited = givenUp.size > 0 && rollsBackToSavepoint(input.sql);
+          const begins = /^\s*BEGIN\b/i.test(input.sql);
+          if (begins) inTransaction = true;
           if (closes) inTransaction = false;
           pending.set(id, {
+            begins,
+            closes,
             awaited: !closes && !unawaited,
             endsTransaction,
             received,
@@ -550,26 +569,35 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           // An unsent savepoint must stay queued, or its rollback would target an older sibling's.
           pendingSavepoints.length = 0;
           if (unawaited) return resume(Effect.succeed([]));
-          const pool = options.pool;
-          if (pool === undefined) return;
+          const { shared } = options;
+          if (shared === undefined) return;
           return Effect.suspend(() => {
             if (!pending.has(id)) return Effect.void;
-            const over = Effect.callback<void>((done) => {
-              givenUp.set(id, () => done(Effect.void));
-            });
-            // The rest of a transaction may go on without this read; its end sets the worker aside.
-            // Otherwise the slot stays taken until that is settled, so that no other read queues behind this one.
-            return inTransaction
+            // The rest of a transaction may go on without this read. A read of its own keeps the slot until the check, so
+            // that no other queues behind it.
+            const left = inTransaction
               ? Effect.sync(() => givenUp.set(id, () => {}))
-              : Effect.raceFirst(over, setAsideSoon(pool));
+              : Effect.callback<void>((resume) => {
+                  leaving = true;
+                  givenUp.set(id, () => {
+                    leaving = false;
+                    resume(Effect.void);
+                  });
+                });
+            if (watching) {
+              givenUpSinceCheck = true;
+              return left;
+            }
+            watching = true;
+            return Effect.andThen(
+              Effect.forkIn(watch(shared.pool, shared.slot), workerScope),
+              left,
+            );
           });
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock
         // must not move on while the worker is still applying it. Reads stay cancellable.
-        if (options.role === "writer") return Effect.uninterruptible(reply);
-        return options.pool !== undefined && givenUp.size > 0 && closesTransaction(input.sql)
-          ? Effect.andThen(Effect.forkIn(setAsideSoon(options.pool), workerScope), reply)
-          : reply;
+        return options.role === "writer" ? Effect.uninterruptible(reply) : reply;
       });
 
     const connection = identity<Connection>({
@@ -701,8 +729,17 @@ const startFailure = (error: SqlError) => {
 
 // A reader that cannot start turns off the whole pool, so routing never picks a dead slot, until
 // one background retry starts it again.
-const makeReader = Effect.fnUntraced(function* (filename: string, pool: ReaderPool) {
-  const acquire = yield* makeWorkerConnection({ filename, role: "reader", readOnly: true, pool });
+const makeReader = Effect.fnUntraced(function* (
+  filename: string,
+  pool: ReaderPool,
+  slot: ReaderSlot,
+) {
+  const acquire = yield* makeWorkerConnection({
+    filename,
+    role: "reader",
+    readOnly: true,
+    shared: { pool, slot },
+  });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
 
@@ -1040,16 +1077,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const readerPool: ReaderPool = { unavailable: false, finishing: 0 };
   const readers =
     options.readerWorker && isFileDatabase
-      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
-          Effect.map(
-            Effect.all([makeReader(options.filename, readerPool), Semaphore.make(1)]),
-            ([acquire, lock]) => ({
-              acquire,
-              lock,
-              claimed: false,
-            }),
-          ),
-        )
+      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () => {
+          const slot: ReaderSlot = { claimed: false };
+          return Effect.map(
+            Effect.all([makeReader(options.filename, readerPool, slot), Semaphore.make(1)]),
+            ([acquire, lock]) => Object.assign(slot, { acquire, lock }),
+          );
+        })
       : [];
   // One permit per slot, so a queued read waits for any reader, not one it picked while all were busy.
   const readerAdmission = yield* Semaphore.make(readers.length);

@@ -2,13 +2,15 @@
 import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
@@ -22,6 +24,7 @@ const seen = vi.hoisted(() => ({
   most: 0,
   longReads: 0,
   onLongRead: () => {},
+  onExit: () => {},
   /** Long reads that ran to their end with someone still listening to the worker. */
   longAnswers: 0,
   /** Readers started from now on never get ready. */
@@ -52,20 +55,33 @@ vi.mock("node:worker_threads", async (importOriginal) => {
       const { test } = seen;
       seen.most = Math.max(seen.most, ++seen.alive);
       this.once("exit", () => {
-        if (seen.test === test) seen.alive--;
+        if (seen.test !== test) return;
+        seen.alive--;
+        seen.onExit();
       });
       seen.exits.push(new Promise((resolve) => this.once("exit", () => resolve())));
       this.on("message", (reply: { readonly id: number; readonly more?: boolean }) => {
-        if (seen.test === test && this.long.has(reply.id) && reply.more !== true)
-          seen.longAnswers++;
+        if (!this.long.has(reply.id) || reply.more === true) return;
+        this.long.delete(reply.id);
+        if (seen.test === test) seen.longAnswers++;
       });
     }
     override postMessage(message: { readonly id: number; readonly sql?: string }) {
       super.postMessage(message);
       if (!message.sql?.includes("long_read")) return;
       this.long.add(message.id);
-      seen.longReads++;
-      seen.onLongRead();
+      // Counted once it is being worked on: one set aside before that would be gone at once.
+      const before = this.performance.eventLoopUtilization();
+      const whenAtWork = () => {
+        const { active } = this.performance.eventLoopUtilization(before);
+        if (this.long.has(message.id) && active < 5 && this.threadId !== -1) {
+          setImmediate(whenAtWork);
+          return;
+        }
+        seen.longReads++;
+        seen.onLongRead();
+      };
+      whenAtWork();
     }
   }
   return { ...actual, Worker: WatchedWorker };
@@ -110,6 +126,11 @@ const longReadsSent = (total: number) =>
 /** Lets the clock run while `effect` does. */
 const asTimePasses = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.raceFirst(effect, Effect.forever(TestClock.adjust("100 millis")));
+/** It pauses after each of its steps, so that others get between them. */
+const startSlowly = (read: Effect.Effect<number, SqlError.SqlError>) =>
+  Effect.forkChild(
+    Effect.provideService(SqliteClient.readOnly(read), Scheduler.MaxOpsBeforeYield, 1),
+  );
 /** Starts the reads, gives them up once a worker has them, and returns when their callers are told. */
 const giveUp = Effect.fnUntraced(function* <A, E, R>(reads: ReadonlyArray<Effect.Effect<A, E, R>>) {
   const sent = seen.longReads + reads.length;
@@ -267,6 +288,65 @@ it.effect("the wait for a read that ended doesn't reach the next transaction", (
   );
 });
 
+// With no room to set it aside, a reader is claimed again while the read given up before still runs on it. Room comes at
+// different moments between that claim and the first use of the reader: the next read pauses after each of its steps.
+it.effect("a reader claimed again is not taken away", () => {
+  fresh();
+  return client((sql) =>
+    Effect.gen(function* () {
+      const gone = (n: number, millions: number) =>
+        giveUp(times(n, long(sql, millions).pipe(SqliteClient.readOnly)));
+      // Eleven finish for long. In each round a twelfth does for a moment, and four are held meanwhile.
+      yield* gone(4, 120);
+      yield* gone(4, 120);
+      yield* gone(3, 120);
+      for (const steps of [38, 44, 50]) {
+        const alone: Effect.Effect<number, SqlError.SqlError> = count(sql);
+        for (const next of [alone, sql.withTransaction(alone)]) {
+          const room = new Promise<void>((resolve) => {
+            seen.onExit = resolve;
+          });
+          yield* gone(1, 3);
+          yield* gone(4, 8);
+          yield* Effect.promise(() => room);
+          const fibers = yield* Effect.forEach(times(4, next), startSlowly);
+          for (let step = 0; step < steps; step++) yield* Effect.yieldNow;
+          yield* TestClock.adjust("100 millis");
+          const answers = yield* asTimePasses(Effect.forEach(fibers, (fiber) => Fiber.join(fiber)));
+          assert.deepEqual(answers, times(4, 1), `after ${steps} steps`);
+          yield* Effect.all(times(4, small(sql)), { concurrency: 4 });
+        }
+      }
+    }),
+  );
+});
+
+it.effect("a BEGIN that failed doesn't leave its reader in a transaction", () => {
+  fresh();
+  return client((sql) =>
+    Effect.gen(function* () {
+      const failed = sql.unsafe("BEGIN nothing").pipe(SqliteClient.readOnly, Effect.flip);
+      yield* Effect.all(times(4, failed), { concurrency: 4 });
+      yield* giveUp(times(4, long(sql, 30).pipe(SqliteClient.readOnly)));
+      assert.equal(yield* small(sql), 1);
+      assert.equal(seen.longAnswers, 0);
+    }),
+  );
+});
+
+it.effect("reads that are cancelled again and again share one watch", () => {
+  fresh();
+  return client((sql) =>
+    Effect.gen(function* () {
+      for (let round = 0; round < 20; round++)
+        yield* giveUp(times(4, long(sql, 0.2).pipe(SqliteClient.readOnly)));
+      yield* asTimePasses(Effect.promise(() => Promise.all(seen.exits.slice(0, -4))));
+      assert.equal(yield* small(sql), 1);
+      assert.isAtMost(seen.most, 16);
+    }),
+  );
+});
+
 it.effect("a new reader that is slow to start keeps only its own slot waiting", () => {
   fresh();
   return client((sql) =>
@@ -277,16 +357,19 @@ it.effect("a new reader that is slow to start keeps only its own slot waiting", 
       yield* Effect.yieldNow;
       yield* TestClock.adjust("30 seconds");
       // Were the readers turned off, these would wait for the writer.
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
-          yield* sql`INSERT INTO entries VALUES ('second')`;
-          const reads = Effect.all(times(3, small(sql)), { concurrency: 3 });
-          assert.deepEqual(
-            yield* reads.pipe(Effect.updateContext(Context.omit(sql.transactionService))),
-            [1, 1, 1],
-          );
-        }),
+      const written = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<void>();
+      const write = yield* sql`INSERT INTO entries VALUES ('second')`.pipe(
+        Effect.andThen(Deferred.succeed(written, undefined)),
+        Effect.andThen(Deferred.await(answered)),
+        sql.withTransaction,
+        Effect.forkChild,
       );
+      yield* Deferred.await(written);
+      const answers = yield* Effect.all(times(3, small(sql)), { concurrency: 3 });
+      assert.deepEqual(answers, times(3, 1));
+      yield* Deferred.succeed(answered, undefined);
+      yield* Fiber.join(write);
       assert.equal(seen.exits.length, 5);
       yield* Fiber.interrupt(slow);
     }),
