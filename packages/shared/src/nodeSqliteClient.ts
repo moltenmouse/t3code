@@ -353,10 +353,12 @@ const endsReadTransaction = (sql: string) => /^\s*ROLLBACK\b|^\s*COMMIT\b/i.test
 
 /** Not `ROLLBACK TO` a savepoint, after which the transaction goes on. */
 const closesTransaction = (sql: string) => /^\s*(ROLLBACK|COMMIT)\s*;?\s*$/i.test(sql);
+const rollsBackToSavepoint = (sql: string) => /^\s*ROLLBACK\s+TO\b/i.test(sql);
 
 // WAL readers run concurrently; one worker serialized every read behind the slowest transaction.
 const READER_POOL_SIZE = 4;
 const READER_STARTUP_TIMEOUT = Duration.seconds(10);
+const READER_RESTART_TIMEOUT = Duration.minutes(2);
 const READER_RETRY_DELAY = Duration.seconds(1);
 const READER_RETRY_MAX_DELAY = Duration.minutes(1);
 
@@ -391,6 +393,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       }
     | undefined;
   let nextRequestId = 0;
+  let wasReady = false;
   // Materialize nested savepoints with the next statement; empty jobs need no worker round trip.
   const pendingSavepoints: string[] = [];
   // A replacement writer would lose the pragmas callers set on it, such as foreign_keys.
@@ -418,7 +421,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     const pending = new Map<
       number,
       {
-        readonly closesTransaction: boolean;
+        /** Something other than the end of a read needs the answer. */
+        readonly awaited: boolean;
         readonly endsTransaction: boolean;
         readonly received: Int32Array;
         readonly rows: Array<unknown>;
@@ -443,10 +447,11 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     };
     /** Whether that is settled; if not, the pool has no room for one more yet. */
     const setAside = (pool: ReaderPool) => {
-      if (givenUp.size === 0) return true;
+      // A transaction that uses the worker by now goes on with it.
+      if (givenUp.size === 0 || inTransaction) return true;
       // Whoever queued behind it needs this worker's answer, so it stays.
       for (const [id, request] of pending) {
-        if (!givenUp.has(id) && !request.closesTransaction) return true;
+        if (request.awaited && !givenUp.has(id)) return true;
       }
       if (pool.finishing >= MAX_FINISHING_READERS) return false;
       pool.finishing++;
@@ -512,10 +517,14 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           const id = nextRequestId++;
           const received = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
           const closes = closesTransaction(input.sql);
+          // A nested read ends with this, and can't be interrupted in it: its given-up read would be waited for before
+          // the outer transaction could end. Only later statements need it done, and they come after it.
+          const unawaited =
+            options.pool !== undefined && givenUp.size > 0 && rollsBackToSavepoint(input.sql);
           if (/^\s*BEGIN\b/i.test(input.sql)) inTransaction = true;
           if (closes) inTransaction = false;
           pending.set(id, {
-            closesTransaction: closes,
+            awaited: !closes && !unawaited,
             endsTransaction,
             received,
             rows: [],
@@ -540,6 +549,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           worker.postMessage(message);
           // An unsent savepoint must stay queued, or its rollback would target an older sibling's.
           pendingSavepoints.length = 0;
+          if (unawaited) return resume(Effect.succeed([]));
           const pool = options.pool;
           if (pool === undefined) return;
           return Effect.suspend(() => {
@@ -647,15 +657,21 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       Effect.withFiber((fiber) => {
         const restore = Context.get(fiber.context, ReadOnly) ?? identity;
         // Readers fall back to the writer; the writer has no fallback, so a slow disk only delays it.
+        // aiva P62: a reader that opened the database before is only slow to start again, on a busy machine: its own slot
+        // waits, where giving up would send every read to the writer.
         return restore(
           options.role === "reader"
-            ? Effect.timeoutOption(started, READER_STARTUP_TIMEOUT)
+            ? Effect.timeoutOption(
+                started,
+                wasReady ? READER_RESTART_TIMEOUT : READER_STARTUP_TIMEOUT,
+              )
             : Effect.asSome(started),
         );
       }),
       (startup): Effect.Effect<Connection, SqlError> => {
         const outcome = Option.getOrUndefined(startup);
         if (outcome?.type === "ready") {
+          wasReady = true;
           // A late ready event must not hand out a worker retired by another acquire timeout.
           return current === entry
             ? Effect.succeed(entry.connection)
@@ -665,7 +681,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return Effect.fail(
           failedWith(
             outcome ?? {
-              message: `${label} did not open the database within ${Duration.toMillis(READER_STARTUP_TIMEOUT)} ms`,
+              message: `${label} did not open the database within ${Duration.toMillis(wasReady ? READER_RESTART_TIMEOUT : READER_STARTUP_TIMEOUT)} ms`,
             },
             "open",
           ),
