@@ -351,11 +351,26 @@ const failedWith = (
 // Read-transaction cleanup succeeds after worker exit because it can no longer change anything.
 const endsReadTransaction = (sql: string) => /^\s*ROLLBACK\b|^\s*COMMIT\b/i.test(sql);
 
+/** Not `ROLLBACK TO` a savepoint, after which the transaction goes on. */
+const closesTransaction = (sql: string) => /^\s*(ROLLBACK|COMMIT)\s*;?\s*$/i.test(sql);
+
 // WAL readers run concurrently; one worker serialized every read behind the slowest transaction.
 const READER_POOL_SIZE = 4;
 const READER_STARTUP_TIMEOUT = Duration.seconds(10);
 const READER_RETRY_DELAY = Duration.seconds(1);
 const READER_RETRY_MAX_DELAY = Duration.minutes(1);
+
+// aiva P62: SQLite can't be stopped halfway through a statement here, so a read that was given up kept its reader, and
+// everyone queued for it, until it was over. Its worker is set aside to finish alone, and the slot starts a new one.
+// Those finishing still use the disk and some 9 MB each, so only so many may at once; beyond that a reader stays
+// held, as before. On a slow disk 12 kept small reads going with three apps asking again and again; 4 did not.
+const GIVEN_UP_GRACE = Duration.millis(100);
+const MAX_FINISHING_READERS = 12;
+
+interface ReaderPool {
+  unavailable: boolean;
+  finishing: number;
+}
 
 // Bind transactions to one worker; fail after its exit instead of resuming outside the transaction on a replacement.
 const makeWorkerConnection = Effect.fnUntraced(function* (options: {
@@ -363,9 +378,11 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
   readonly onReply?: () => void;
+  readonly pool?: ReaderPool;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
+  const workerScope = yield* Effect.scope;
   let current:
     | {
         readonly worker: NodeWorkerThreads.Worker;
@@ -395,9 +412,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       announce = resolve;
     });
     let stoppedMessage: string | undefined;
+    let inTransaction = false;
+    /** Reads whose caller has gone, and what to tell it when they are over or set aside. */
+    const givenUp = new Map<number, () => void>();
     const pending = new Map<
       number,
       {
+        readonly closesTransaction: boolean;
         readonly endsTransaction: boolean;
         readonly received: Int32Array;
         readonly rows: Array<unknown>;
@@ -417,7 +438,35 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         );
       }
       pending.clear();
+      for (const over of givenUp.values()) over();
+      givenUp.clear();
     };
+    /** Whether that is settled; if not, the pool has no room for one more yet. */
+    const setAside = (pool: ReaderPool) => {
+      if (givenUp.size === 0) return true;
+      // Whoever queued behind it needs this worker's answer, so it stays.
+      for (const [id, request] of pending) {
+        if (!givenUp.has(id) && !request.closesTransaction) return true;
+      }
+      if (pool.finishing >= MAX_FINISHING_READERS) return false;
+      pool.finishing++;
+      stop(`${label} was still busy with a read that was given up`);
+      worker.unref();
+      void worker.terminate().finally(() => {
+        pool.finishing--;
+      });
+      return true;
+    };
+    const setAsideSoon = (pool: ReaderPool): Effect.Effect<void> =>
+      Effect.sleep(GIVEN_UP_GRACE).pipe(
+        Effect.andThen(
+          Effect.suspend(() =>
+            setAside(pool)
+              ? Effect.void
+              : Effect.asVoid(Effect.forkIn(setAsideSoon(pool), workerScope)),
+          ),
+        ),
+      );
     worker.on("message", (reply: WorkerReply | WorkerStartup) => {
       if ("type" in reply) {
         announce(reply);
@@ -433,6 +482,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return;
       }
       pending.delete(reply.id);
+      givenUp.get(reply.id)?.();
+      givenUp.delete(reply.id);
       if (pending.size === 0) worker.unref();
       options.onReply?.();
       if ("rows" in reply && request.rows.length > 0) {
@@ -460,7 +511,11 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         const reply = Effect.callback<ReadonlyArray<any>, SqlError>((resume) => {
           const id = nextRequestId++;
           const received = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+          const closes = closesTransaction(input.sql);
+          if (/^\s*BEGIN\b/i.test(input.sql)) inTransaction = true;
+          if (closes) inTransaction = false;
           pending.set(id, {
+            closesTransaction: closes,
             endsTransaction,
             received,
             rows: [],
@@ -485,10 +540,26 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
           worker.postMessage(message);
           // An unsent savepoint must stay queued, or its rollback would target an older sibling's.
           pendingSavepoints.length = 0;
+          const pool = options.pool;
+          if (pool === undefined) return;
+          return Effect.suspend(() => {
+            if (!pending.has(id)) return Effect.void;
+            const over = Effect.callback<void>((done) => {
+              givenUp.set(id, () => done(Effect.void));
+            });
+            // The rest of a transaction may go on without this read; its end sets the worker aside.
+            // Otherwise the slot stays taken until that is settled, so that no other read queues behind this one.
+            return inTransaction
+              ? Effect.sync(() => givenUp.set(id, () => {}))
+              : Effect.raceFirst(over, setAsideSoon(pool));
+          });
         });
         // A posted write runs to the end, as it did on the event loop; the caller and its lock
         // must not move on while the worker is still applying it. Reads stay cancellable.
-        return options.role === "writer" ? Effect.uninterruptible(reply) : reply;
+        if (options.role === "writer") return Effect.uninterruptible(reply);
+        return options.pool !== undefined && givenUp.size > 0 && closesTransaction(input.sql)
+          ? Effect.andThen(Effect.forkIn(setAsideSoon(options.pool), workerScope), reply)
+          : reply;
       });
 
     const connection = identity<Connection>({
@@ -614,8 +685,8 @@ const startFailure = (error: SqlError) => {
 
 // A reader that cannot start turns off the whole pool, so routing never picks a dead slot, until
 // one background retry starts it again.
-const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavailable: boolean }) {
-  const acquire = yield* makeWorkerConnection({ filename, role: "reader", readOnly: true });
+const makeReader = Effect.fnUntraced(function* (filename: string, pool: ReaderPool) {
+  const acquire = yield* makeWorkerConnection({ filename, role: "reader", readOnly: true, pool });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
 
@@ -950,7 +1021,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
       );
     }
   }
-  const readerPool = { unavailable: false };
+  const readerPool: ReaderPool = { unavailable: false, finishing: 0 };
   const readers =
     options.readerWorker && isFileDatabase
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
