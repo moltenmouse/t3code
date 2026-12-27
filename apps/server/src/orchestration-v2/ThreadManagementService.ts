@@ -2,12 +2,13 @@ import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
 } from "@t3tools/contracts";
-import type {
-  ActiveThreadListEntry,
-  ProjectionRecordField,
-  ProjectionRecordFilter,
-  ProjectionRecords,
-  ShellSnapshotOptions,
+import {
+  type ActiveThreadListEntry,
+  type ProjectionRecordField,
+  type ProjectionRecordFilter,
+  type ProjectionRecords,
+  ProjectionStoreThreadNotFoundError,
+  type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
 import {
   type ChatAttachment,
@@ -642,6 +643,7 @@ function latestSteerableRun(
 const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
+const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 
 const make = Effect.gen(function* () {
@@ -1933,8 +1935,17 @@ const make = Effect.gen(function* () {
       if (idleChildThreadIds.has(threadId) && !activeChildThreadIds.has(threadId)) continue;
       yield* Effect.gen(function* () {
         // Aiva P44: a child a person moved to another parent is no longer this thread's to stop.
-        const { thread: childThread } = yield* orchestrator.getThreadRecords(threadId, []);
-        if (childThread.lineage.parentThreadId !== input.threadId) return;
+        // aiva P58: one deleted for good has no thread left, and nothing to stop; its task stays here.
+        const childThread = yield* orchestrator.getThreadRecords(threadId, []).pipe(
+          Effect.map((records) => records.thread),
+          Effect.catchTags({
+            OrchestratorProjectionError: (error) =>
+              isProjectionStoreThreadNotFoundError(error.cause)
+                ? Effect.succeed(null)
+                : Effect.fail(error),
+          }),
+        );
+        if (childThread?.lineage.parentThreadId !== input.threadId) return;
         let shouldStop = activeChildThreadIds.has(threadId);
         let hasAppOwnedChildren = true;
         if (!shouldStop) {

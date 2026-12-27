@@ -3181,7 +3181,7 @@ const checkQueueAndStopReads = (type: "thread.stop" | "run.interrupt") =>
     const cancelledRun = (yield* projections.getThreadProjection(threadId)).runs.at(-1)!;
     assert.equal(cancelledRun.status, "queued");
     statements.splice(0);
-    stopReads.length = 0;
+    queueReads.length = 0;
     // It's the only one waiting, so it's there already: what's read is the same.
     const unmoved = yield* observed(
       orchestrator

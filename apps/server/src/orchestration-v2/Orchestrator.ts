@@ -15499,6 +15499,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly interruptedWakeTaskIds?: ReadonlyArray<NodeId>;
     }) {
       const { projection, parentRunId, command, events } = input;
+      // aiva P58: the Stop has read every task that isn't over and reported; a session can have a hundred such turns.
+      const subagents = projection.subagents.filter((task) => task.runId === parentRunId);
       const parentRun =
         projection.runs.find((run) => run.id === parentRunId) ??
         (yield* projectionStore
@@ -15507,16 +15509,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         parentRun === undefined ||
         (parentRun.delegatedCompletion === undefined &&
-          !projection.subagents.some(
-            (task) => task.origin === "app_owned" && task.runId === parentRunId,
-          ))
+          !(
+            subagents.length > 0
+              ? subagents
+              : (yield* loadProjectionForCommand(command, ["subagents"], {
+                  subagentRunIds: [parentRunId],
+                })).subagents
+          ).some((task) => task.origin === "app_owned"))
       ) {
         return;
       }
-      const { subagents } = yield* loadProjectionForCommand(command, ["subagents"], {
-        subagentRunIds: [parentRunId],
-        omitSettledSubagents: true,
-      });
       // Stop can clear an existing delivery or cancel its wake. It never reserves a new one.
       const delivery = parentRun.delegatedCompletion?.delivery;
       const messages =
@@ -16039,6 +16041,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...turnItems.flatMap((item) => (item.runId === null ? [] : [item.runId])),
         ],
         runtimeRequestStatuses: ["pending"],
+        omitSettledSubagents: true,
       },
     );
     const projection = { ...records, turnItems };
@@ -16683,20 +16686,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "providerThreads", "subagents"],
       {
         stopRunIds: turnItems.flatMap((item) => (item.runId === null ? [] : [item.runId])),
+        omitSettledSubagents: true,
       },
     );
     const projection = { ...records, turnItems };
     if (projection.thread.deletedAt !== null) return undefined;
     // Queued after the interrupt, since a thread's effects run in order.
-    const stopDelegatedTasks =
-      command.stopDelegatedTasks === false ||
-      !projection.subagents.some(
-        (task) =>
-          task.origin === "app_owned" &&
-          (task.childThreadId !== null || task.remoteChild !== undefined),
-      )
-        ? Effect.void
-        : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
+    const isDelegated = (task: OrchestrationV2Subagent) =>
+      task.origin === "app_owned" &&
+      (task.childThreadId !== null || task.remoteChild !== undefined);
+    // aiva P58: a task that is over and reported can have a child that works on; those aren't read above.
+    const hasDelegated =
+      command.stopDelegatedTasks !== false &&
+      (projection.subagents.some(isDelegated) ||
+        (yield* projectionStore
+          .listAppOwnedChildThreadIds(command.threadId)
+          .pipe(mapDispatchError(command))).length > 0 ||
+        (yield* loadProjectionForCommand(command, ["subagents"])).subagents.some(isDelegated));
+    const stopDelegatedTasks = !hasDelegated
+      ? Effect.void
+      : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
     const latestRun = projection.runs.findLast((run) => run.status !== "queued");
     const target =
       projection.runs.findLast(
