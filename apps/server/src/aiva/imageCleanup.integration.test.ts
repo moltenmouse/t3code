@@ -3,6 +3,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
@@ -243,6 +244,22 @@ test("checks a file t3 already wrote, and has it on the disk before the record l
   assert.equal(NodeFS.statSync(damaged!).ino, ino);
 });
 
+test("stops among records without pictures, and leaves the database to others", async () => {
+  addThread("thread:a");
+  for (let i = 0; i < 10; i += 1)
+    addItem("thread:a", `w${i}`, [{ type: "text", text: "x".repeat(2_000) }]);
+  let looks = 0;
+  const signal = {
+    get aborted() {
+      looks += 1;
+      return looks > 4;
+    },
+  } as AbortSignal;
+  assert.include(await cleanUp({ signal }), { records: 4, withImages: 0, stopped: true });
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE");
+  assert.isFalse(NodeFS.existsSync(`${dbPath}-wal`));
+});
+
 test("a report stops when asked, too", async () => {
   addThread("thread:a");
   for (let i = 1; i <= 50; i += 1) addItem("thread:a", `i${i}`, [image(picture(i))]);
@@ -463,6 +480,107 @@ test("stops between Claude's records when asked, and clears what a killed run le
   assert.equal(done(), 30);
   assert.isFalse(NodeFS.existsSync(leftover));
   assert.isTrue(NodeFS.existsSync(inUse));
+});
+
+/** The module itself, whose functions can be stood in for. */
+const NodeFSDefault = (NodeFS as unknown as { default: typeof NodeFS }).default;
+
+/** Runs `body` with some of `node:fs` stood in for. */
+const withFs = async (stand: Partial<typeof NodeFS>, body: () => Promise<void>) => {
+  const real = Object.fromEntries(
+    Object.keys(stand).map((name) => [name, NodeFSDefault[name as keyof typeof NodeFS]]),
+  );
+  Object.assign(NodeFSDefault, stand);
+  NodeModule.syncBuiltinESMExports();
+  try {
+    await body();
+  } finally {
+    Object.assign(NodeFSDefault, real);
+    NodeModule.syncBuiltinESMExports();
+  }
+};
+
+test("leaves a record written while t3 is asked about its session", async () => {
+  const path = addSession("busy");
+  const { prepare } = NodeSqlite.DatabaseSync.prototype;
+  let asked = 0;
+  const spy = vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare").mockImplementation(function (
+    this: NodeSqlite.DatabaseSync,
+    sql: string,
+  ) {
+    // The second time is the look just before the swap.
+    if (sql.includes("nativeThreadRef") && (asked += 1) === 2)
+      NodeFS.appendFileSync(path, line({ type: "assistant", late: true }));
+    return prepare.call(this, sql);
+  });
+  const report = await cleanRecords();
+  spy.mockRestore();
+  assert.equal(report.left["changed meanwhile"].files, 1);
+  assert.notInclude(text(path), REMOVED_IMAGE_NOTE);
+  assert.include(text(path), '"late":true');
+});
+
+test("carries over what is written as the record is swapped, and flushes the folder", async () => {
+  const path = addSession("late");
+  const late = line({ type: "assistant", message: { content: "z".repeat(5_000) } });
+  const { renameSync, readSync, fsyncSync } = NodeFSDefault;
+  let swapped = false;
+  const flushed: Array<boolean> = [];
+  await withFs(
+    {
+      renameSync: (from, to) => {
+        NodeFS.appendFileSync(path, late);
+        renameSync(from, to);
+        swapped = true;
+      },
+      // A read may give less than it was asked for.
+      readSync: ((fd: number, buffer: Buffer, offset: number, length: number, position: number) =>
+        readSync(fd, buffer, offset, swapped ? Math.min(length, 999) : length, position)) as never,
+      fsyncSync: (fd) => {
+        if (swapped) flushed.push(NodeFS.fstatSync(fd).isDirectory());
+        fsyncSync(fd);
+      },
+    },
+    async () => {
+      assert.include(await cleanRecords(), { withImages: 1 });
+    },
+  );
+  assert.include(text(path), REMOVED_IMAGE_NOTE);
+  assert.isTrue(text(path).endsWith(late));
+  assert.deepEqual(flushed, [true]);
+});
+
+test("swaps them in the messages Claude Code logged as sent, too", async () => {
+  const sent = {
+    type: "api-request-blob",
+    sessionId: "s",
+    hash: "b9ecf36c",
+    message: {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", content: [image(picture(6))] },
+        { type: "text", text: "A message sent meanwhile" },
+        image(picture(5)),
+      ],
+    },
+  };
+  addSession("steered");
+  const path = addRecord("steered.jsonl", LONG_AGO, line(record[2]) + line(sent));
+  assert.include(await cleanRecords(), { withImages: 1, images: 2 });
+  assert.deepEqual(JSON.parse(text(path).trimEnd().split("\n")[1]!), {
+    ...sent,
+    message: {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "t1",
+          content: [{ type: "text", text: REMOVED_IMAGE_NOTE }],
+        },
+        ...sent.message.content.slice(1),
+      ],
+    },
+  });
 });
 
 it.effect("the command refuses a folder without a database, and names what it works on", () =>

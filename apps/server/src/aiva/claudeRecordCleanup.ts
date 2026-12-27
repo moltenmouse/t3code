@@ -36,7 +36,10 @@ function withoutToolImages(line: string): {
   } catch {
     return { line, images: 0 };
   }
-  if (!isRecord(entry) || entry.type !== "user") return { line, images: 0 };
+  // `api-request-blob` keeps a message as it was sent, when a tool's result went with a person's words. Claude
+  // Code (2.1.354) goes by its `hash` on resume, to not write it twice, and never by its content.
+  if (!isRecord(entry) || (entry.type !== "user" && entry.type !== "api-request-blob"))
+    return { line, images: 0 };
   let images = 0;
   const noted = (blocks: ReadonlyArray<unknown>) =>
     blocks.map((block) =>
@@ -303,6 +306,22 @@ export async function cleanUpClaudeRecords(
   }
 }
 
+/** Makes a rename in it last. */
+function flushFolder(path: string) {
+  let folder: number;
+  try {
+    folder = NodeFS.openSync(path, "r");
+  } catch {
+    // Windows can't open a folder, and keeps its names by itself.
+    return;
+  }
+  try {
+    NodeFS.fsyncSync(folder);
+  } finally {
+    NodeFS.closeSync(folder);
+  }
+}
+
 /** Puts the rewritten record in place, unless its session has moved on since. */
 function swap(path: string, from: number, before: NodeFS.Stats, still: () => boolean): boolean {
   const part = partOf(path);
@@ -312,12 +331,14 @@ function swap(path: string, from: number, before: NodeFS.Stats, still: () => boo
     // Its time stays: t3 and Claude Code go by it for which copy is newest and which are old.
     NodeFS.futimesSync(to, before.atime, before.mtime);
     NodeFS.fsyncSync(to);
+    // t3's word first, as it takes a while; then nothing but the look at the file before the swap.
+    const resting = still();
     const now = NodeFS.statSync(path);
     if (
+      !resting ||
       now.ino !== before.ino ||
       now.size !== before.size ||
-      now.mtimeMs !== before.mtimeMs ||
-      !still()
+      now.mtimeMs !== before.mtimeMs
     ) {
       NodeFS.rmSync(part);
       return false;
@@ -327,9 +348,15 @@ function swap(path: string, from: number, before: NodeFS.Stats, still: () => boo
     const late = NodeFS.fstatSync(from).size - before.size;
     if (late > 0) {
       const tail = Buffer.alloc(late);
-      NodeFS.readSync(from, tail, 0, late, before.size);
-      NodeFS.appendFileSync(path, tail);
+      let read = 0;
+      while (read < late) {
+        const got = NodeFS.readSync(from, tail, read, late - read, before.size + read);
+        if (got === 0) break;
+        read += got;
+      }
+      NodeFS.appendFileSync(path, tail.subarray(0, read));
     }
+    flushFolder(NodePath.dirname(path));
     return true;
   } catch (error) {
     NodeFS.rmSync(part, { force: true });
