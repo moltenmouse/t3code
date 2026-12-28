@@ -442,7 +442,8 @@ export const layer: Layer.Layer<
           payload: { ...checkpoint, status: "stale" },
         });
       }
-      for (const run of runs) {
+      // Omit delegatedCompletion; a child's report may have been claimed on a run since it was read.
+      for (const { delegatedCompletion: _delegatedCompletion, ...run } of runs) {
         const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
         events.push({
           id: yield* eventId(),

@@ -501,7 +501,8 @@ export const make = Effect.gen(function* () {
           request: { type: "provider-turn.start", runId: run.id },
         });
       }
-      for (const run of resentRuns) {
+      // Its writes omit delegatedCompletion; a child's report may have been claimed on a run since it was read.
+      for (const { delegatedCompletion: _delegatedCompletion, ...run } of resentRuns) {
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -584,7 +585,10 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
-      for (const [index, run] of heldRuns.entries()) {
+      for (const [
+        index,
+        { delegatedCompletion: _delegatedCompletion, ...run },
+      ] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
@@ -691,7 +695,7 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      for (const run of runs) {
+      for (const { delegatedCompletion: _delegatedCompletion, ...run } of runs) {
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",

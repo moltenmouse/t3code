@@ -1026,6 +1026,11 @@ it.layer(layerProjections)("rollback history reads", (it) => {
       const history = yield* seedRollbackHistory;
       const cleanupStarted = yield* Deferred.make<void>();
       const captureDone = yield* Deferred.make<void>();
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE orchestration_v2_projection_runs
+          SET payload_json = json_set(payload_json, '$.delegatedCompletion',
+            json('{"disposition":"open","nextGeneration":1,"delivery":null}'))
+          WHERE thread_id = ${history.threadId}`;
       history.cleanupLock.wait = Deferred.succeed(cleanupStarted, undefined).pipe(
         Effect.andThen(Deferred.await(captureDone)),
       );
@@ -1039,6 +1044,9 @@ it.layer(layerProjections)("rollback history reads", (it) => {
           .map((event) => event.payload.status === "rolled_back" && event.payload.id),
         [3, 4, 5, 6].map(history.runId),
       );
+      // A child's report may have been claimed on a run since it was read; without the field, that one stays.
+      for (const event of history.committed)
+        if (event.type === "run.updated") assert.notProperty(event.payload, "delegatedCompletion");
       assert.deepEqual(history.deletedRefs, []);
 
       yield* Deferred.succeed(captureDone, undefined);

@@ -518,7 +518,8 @@ export const layer: Layer.Layer<
               }),
             );
           }
-          for (const run of runsToRollback) {
+          // Omit delegatedCompletion; a child's report may have been claimed on a run since it was read.
+          for (const { delegatedCompletion: _delegatedCompletion, ...run } of runsToRollback) {
             const rootNode = context.rootNodes.find((candidate) => candidate.id === run.rootNodeId);
             events.push(
               yield* makeEvent({

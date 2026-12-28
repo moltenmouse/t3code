@@ -10,6 +10,7 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   ProjectId,
@@ -93,11 +94,16 @@ export const otherAccount = {
 /** A model a running turn can't change to: it refuses a message that asks for it. */
 export const refusedModel = "refused";
 
+/** What the agent can do; an agent may take a message only by stopping its turn and starting again (`onlyRestarts`). */
+let capabilities: OrchestrationV2ProviderCapabilities = CodexProviderCapabilitiesV2;
+/** Whether the provider has ended its turn (`closed`): it takes no message into it. */
+let over = false;
+
 const driver = ProviderDriverKind.make("codex");
 const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.sync(() => capabilities),
   planSelectionTransition: ({ target }: { readonly target: ModelSelection }) =>
     Effect.succeed(
       target.model === refusedModel
@@ -118,13 +124,13 @@ const orchestrationAdapter = {
           status: "ready",
           cwd: process.cwd(),
           model: modelSelection.model,
-          capabilities: CodexProviderCapabilitiesV2,
+          capabilities,
           createdAt: now,
           updatedAt: now,
           lastError: null,
         },
         events: Stream.never,
-        steerTurn: () => Effect.void,
+        steerTurn: () => (over ? Effect.fail("The turn is over.") : Effect.void),
       })),
     ),
 } as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
@@ -245,6 +251,8 @@ type Sent = "quiet" | "mail" | "agent" | "person" | "parent";
 
 /** A parent whose first turn has ended, and what can happen to it and its children. */
 export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: string) {
+  capabilities = CodexProviderCapabilitiesV2;
+  over = false;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sink = yield* EventSink.EventSinkV2;
   const projects = yield* ProjectService.ProjectService;
@@ -836,6 +844,24 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     );
     yield* deliver;
   });
+  /** The provider has ended the turn of `run`, which t3 hasn't yet. */
+  const closed = Effect.fn("reportQueue.closed")(function* (run: OrchestrationV2Run) {
+    over = true;
+    const now = yield* DateTime.now;
+    const { providerTurns } = yield* read(run.threadId);
+    yield* write(
+      providerTurns
+        .filter((turn) => turn.runAttemptId === run.activeAttemptId && turn.status === "running")
+        .map((turn) => ({
+          ...scope,
+          threadId: run.threadId,
+          runId: run.id,
+          occurredAt: now,
+          type: "provider-turn.updated" as const,
+          payload: { ...turn, status: "completed" as const, completedAt: now },
+        })),
+    );
+  });
   /** The provider holds a message written into a running turn, and hasn't said it read it. */
   const unread = Effect.fn("reportQueue.unread")(function* (
     into: OrchestrationV2Run,
@@ -865,6 +891,14 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     Effect.sync(() => {
       heldUp = Effect.orDie(event).pipe(Effect.andThen(Effect.sync(() => (heldUp = Effect.void))));
     });
+  /** The agent here takes a message into a running turn only by stopping it and starting again. */
+  const onlyRestarts = Effect.sync(() => {
+    const { turns } = CodexProviderCapabilitiesV2;
+    capabilities = {
+      ...CodexProviderCapabilitiesV2,
+      turns: { ...turns, supportsActiveSteering: false },
+    };
+  });
   /** Whether what `during` was given has happened. */
   const happened = Effect.sync(() => meanwhile === undefined);
   /** A person switches an agent on or off for this project. */
@@ -938,6 +972,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     cancel,
     captured,
     child,
+    closed,
     commandId,
     deliver,
     drop,
@@ -946,6 +981,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     holdReportsFor,
     lostTask,
     nextStarted,
+    onlyRestarts,
     open,
     orchestrator,
     parent,

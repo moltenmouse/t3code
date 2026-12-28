@@ -721,6 +721,7 @@ layer("ProviderEventIngestorV2", (it) => {
               completedAt,
               checkpointId: null,
               contextHandoffId: null,
+              delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
             },
           },
           {
@@ -850,7 +851,7 @@ layer("ProviderEventIngestorV2", (it) => {
         nativeTurnId: null,
       });
 
-      yield* ingestor.ingestNormalized({
+      const stored = yield* ingestor.ingestNormalized({
         providerSessionId,
         providerInstanceId: modelSelection.instanceId,
         threadId,
@@ -887,6 +888,12 @@ layer("ProviderEventIngestorV2", (it) => {
         },
       });
 
+      // A child's report may have been claimed on a run since it was read; without the field, that one stays.
+      const rolledBack = stored.flatMap(({ event }) =>
+        event.type === "run.updated" ? [event.payload] : [],
+      );
+      assert.lengthOf(rolledBack, 2);
+      for (const run of rolledBack) assert.notProperty(run, "delegatedCompletion");
       const projection = yield* projectionStore.getThreadProjection(threadId);
       const runIds = [otherProviderRun, keptRun, abandonedRun, unlocatedRun, rewindingRun];
       assert.deepEqual(

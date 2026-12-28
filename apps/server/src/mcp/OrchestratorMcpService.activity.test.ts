@@ -113,6 +113,7 @@ function makeRun(input: {
 }) {
   return {
     id: input.id,
+    userMessageId: MessageId.make(`message-of-${input.id}`),
     ordinal: input.ordinal,
     status: input.status,
     modelSelection: {
@@ -302,6 +303,7 @@ it("readThread preserves caller access errors and matches shell status and lates
     expect(waitingRun.thread.status).toBe("waiting");
     expect(waitingRun.thread.latestRunId).toBe(activeRunId);
     expect(waitingRun.thread.activeRunId).toBe(activeRunId);
+    expect(waitingRun.thread.runMessageId).toBe(`message-of-${activeRunId}`);
 
     Object.assign(projection, {
       runs: [
@@ -318,6 +320,7 @@ it("readThread preserves caller access errors and matches shell status and lates
     const awaiting = yield* service.readThread(makeScope(), { threadId: parentThreadId });
     expect(awaiting.thread.status).toBe("waiting");
     expect(awaiting.thread.latestRunId).toBe(activeRunId);
+    expect(awaiting.thread.runMessageId).toBe(`message-of-${activeRunId}`);
 
     Object.assign(projection, {
       runs: [makeRun({ id: activeRunId, ordinal: 1, status: "failed" })],
