@@ -2979,17 +2979,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
-      // A limited provider would fail and consume every waiting message.
-      if (
+      const outOfUsage =
         options?.continuesLimit !== true &&
         usageLimitHoldsQueue(
           projection,
           queuedRun.providerInstanceId,
           options?.userStarted === true ? undefined : yield* DateTime.now,
-        )
-      ) {
-        return;
-      }
+        );
       // Waits without a hold: lowering the thread's mode starts the queue again.
       if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
         return;
@@ -3029,7 +3025,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         instanceDisabled &&
         !worktreeMissing &&
-        !providerFailed &&
+        (!providerFailed || outOfUsage) &&
         options?.queuedRunId === undefined &&
         aivaReleasesQueueHolds()
       ) {
@@ -3053,6 +3049,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         return "passed-over" as const;
       }
+      // A limited provider would fail and consume every waiting message.
+      if (outOfUsage) return;
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // aiva P27: nothing waits behind a failed worktree setup; the next message retries it.
         if (
@@ -3878,16 +3876,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   // A provider failure hold leaves buffered wakes unheld, so a second pass starts the first one.
-  const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
-    startNextQueuedRunOnce(...args).pipe(
-      Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true
-          ? startNextQueuedRunOnce(args[0])
-          : wakeLeftUnheld === "passed-over"
-            ? startNextQueuedRunOnce(...args)
-            : Effect.void,
-      ),
-    );
+  const startNextQueuedRun = Effect.fnUntraced(function* (
+    ...args: Parameters<typeof startNextQueuedRunOnce>
+  ) {
+    let result = yield* startNextQueuedRunOnce(...args);
+    // AIV-1006: the ones after a message that was passed over can be held for a failed turn, too.
+    if (result === "passed-over") result = yield* startNextQueuedRunOnce(...args);
+    if (result === true) yield* startNextQueuedRunOnce(args[0]);
+  });
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -9608,8 +9604,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const heldRuns = projection.runs.filter(
         (candidate) => candidate.status === "queued" && candidate.queueHeld === true,
       );
+      // AIV-1006: while a Stop ends the turn, what comes in waits, though only a disabled agent's message is held.
       const queueIsHeld =
-        heldRuns.length > 0 && !(yield* aivaOnlyDisabledWait(projection, heldRuns));
+        heldRuns.length > 0 &&
+        ((activeRun !== undefined &&
+          (yield* stopReachedRun(command, command.threadId, activeRun.id))) ||
+          !(yield* aivaOnlyDisabledWait(projection, heldRuns)));
       // Buffered wakes need a T3 run for output the CLI already started producing.
       // Stop still holds wakes that arrive before the active run settles.
       const wakeSkipsHold =
@@ -19617,6 +19617,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
                 ),
               );
+              // aiva P53: one the turn refused waits for a turn of its own, so nothing is parked behind it any more.
+              if (!aivaReportsJoin()) continue;
+              const after = yield* projectionStore.getThreadRecords(
+                threadId,
+                ["runs", "providerTurns"],
+                { runIds: [queued.id], providerTurnIds: [turn.id] },
+              );
+              const [refused] = after.runs;
+              if (
+                refused?.status !== "queued" ||
+                refused.steerWhenReadyRunId !== run.id ||
+                after.providerTurns[0]?.status !== "running"
+              )
+                continue;
+              const { steerWhenReadyRunId: _, ...waiting } = refused;
+              yield* writeSystemEvents([
+                {
+                  type: "run.updated",
+                  threadId,
+                  runId: waiting.id,
+                  providerInstanceId: waiting.providerInstanceId,
+                  occurredAt: yield* DateTime.now,
+                  payload: waiting,
+                },
+              ]);
             }
           },
           (effect, stored) => threadDispatch.withLock(stored.event.threadId, effect),

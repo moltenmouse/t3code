@@ -90,12 +90,20 @@ export const otherAccount = {
   model: "auto",
 } satisfies ModelSelection;
 
+/** A model a running turn can't change to: it refuses a message that asks for it. */
+export const refusedModel = "refused";
+
 const driver = ProviderDriverKind.make("codex");
 const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+  planSelectionTransition: ({ target }: { readonly target: ModelSelection }) =>
+    Effect.succeed(
+      target.model === refusedModel
+        ? { type: "reject", reason: "Not in a running session." }
+        : { type: "apply_on_next_turn" },
+    ),
   // Enough of a session for t3 to take a steer; nothing runs in it.
   openSession: (input: { readonly providerSessionId: ProviderSessionId }) =>
     DateTime.now.pipe(

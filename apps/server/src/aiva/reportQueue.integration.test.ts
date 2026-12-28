@@ -13,7 +13,7 @@ import * as Fiber from "effect/Fiber";
 
 import { queuedRunsInDeliveryOrder } from "../orchestration-v2/QueuedRunOrder.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { layerReportQueue, makeWorld, otherAccount } from "./reportQueue.testkit.ts";
+import { layerReportQueue, makeWorld, otherAccount, refusedModel } from "./reportQueue.testkit.ts";
 
 const settings = NodePath.join(
   NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "aiva-report-queue-")),
@@ -334,6 +334,35 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           written.pipe(Effect.map((all) => all.length === 4)),
         );
         assert.deepEqual(yield* written, ["One.", "Two.", "Three.", "Four."]);
+      }),
+    );
+
+    it.effect("takes a person's messages though it refused one of theirs", () =>
+      Effect.gen(function* () {
+        const world = yield* makeWorld("refused");
+        const turn = yield* world.send(world.parent, "person", "One.");
+        yield* world.play(turn, "running");
+        const write = (text: string, model?: string) =>
+          world.send(world.parent, "person", text, { steer: turn.id }, model);
+        const refused = yield* write("Two.", refusedModel);
+        yield* write("Three.");
+        yield* world.open(turn);
+        const isIn = (text: string) =>
+          world
+            .read(world.parent)
+            .pipe(
+              Effect.map(({ messages }) =>
+                messages.some((row) => row.text === text && row.runId === turn.id),
+              ),
+            );
+        yield* world.until("the third is in the turn", isIn("Three."));
+        yield* write("Four.");
+        assert.isTrue(yield* isIn("Four."));
+        const { runs } = yield* world.read(world.parent);
+        assert.deepEqual(
+          runs.filter((run) => run.status === "queued").map((run) => run.id),
+          [refused.id],
+        );
       }),
     );
 
@@ -714,6 +743,76 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           yield* world.switchAgent(otherAccount, true);
           assert.equal((yield* goOn(report)).id, there.id);
         }),
+    );
+
+    it.effect(
+      "wakes behind a message for an agent that is switched off, though its turn failed",
+      () =>
+        Effect.gen(function* () {
+          const world = yield* working("off-then-failed", []);
+          const queue = (text: string, account?: typeof otherAccount) =>
+            world.send(world.parent, "person", text, "queue_after_active", account);
+          const there = yield* queue("On the other one.", otherAccount);
+          const here = yield* queue("Here.");
+          const wake = yield* world.wake(world.parent);
+          yield* world.switchAgent(otherAccount, false);
+          yield* world.play(world.turn, "failed", undefined, "provider");
+          assert.equal((yield* world.nextStarted(world.turn)).id, wake.id);
+          const { runs } = yield* world.read(world.parent);
+          for (const { id } of [there, here])
+            assert.isTrue(runs.find((run) => run.id === id)?.queueHeld);
+        }),
+    );
+
+    it.effect("passes over a message for an agent that is switched off and out of usage", () =>
+      Effect.gen(function* () {
+        const world = yield* working("off-and-out", []);
+        yield* world.play(world.turn, "completed", "Done.");
+        const limited = yield* world.seedRun(world.parent, 3, "running", otherAccount);
+        yield* world.send(
+          world.parent,
+          "person",
+          "On the other one.",
+          "queue_after_active",
+          otherAccount,
+        );
+        const here = yield* world.send(
+          world.parent,
+          "person",
+          "Here.",
+          "queue_after_active",
+          "gpt-5.4",
+        );
+        yield* world.switchAgent(otherAccount, false);
+        yield* world.play(limited, "failed", undefined, "limit");
+        assert.equal((yield* world.nextStarted(limited)).id, here.id);
+      }),
+    );
+
+    it.effect("starts nothing by itself after a Stop, whatever agent is switched off", () =>
+      Effect.gen(function* () {
+        const world = yield* working("off-and-stopped", []);
+        yield* world.send(
+          world.parent,
+          "person",
+          "On the other one.",
+          "queue_after_active",
+          otherAccount,
+        );
+        yield* world.send(world.parent, "person", "Here.", "queue_after_active");
+        yield* world.switchAgent(otherAccount, false);
+        yield* world.play(world.turn, "completed", "Done.");
+        const turn = yield* world.nextStarted(world.turn);
+        yield* world.play(turn, "running");
+        yield* world.stopped(turn);
+        // The turn hasn't ended yet.
+        const came = [
+          yield* world.wake(world.parent),
+          yield* world.send(world.parent, "agent", "From an agent.", "queue_after_active"),
+        ];
+        const { runs } = yield* world.read(world.parent);
+        for (const { id } of came) assert.isTrue(runs.find((run) => run.id === id)?.queueHeld);
+      }),
     );
 
     it.effect("holds nothing else for a message that waits for an agent that is switched off", () =>
