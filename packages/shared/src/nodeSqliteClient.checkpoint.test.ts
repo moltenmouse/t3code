@@ -13,13 +13,22 @@ import { vi } from "vite-plus/test";
 
 import * as SqliteClient from "./nodeSqliteClient.ts";
 
+const checkpoints = vi.hoisted(() => ({
+  worker: undefined as NodeWorkerThreads.Worker | undefined,
+  refused: false,
+}));
+
 /** The checkpoint worker is never told of a write here, so what is copied, the writer copied. */
 vi.mock("node:worker_threads", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeWorkerThreads>();
   class QuietCheckpoints extends actual.Worker {
     constructor(...args: ConstructorParameters<typeof actual.Worker>) {
+      if (checkpoints.refused && args[1]?.workerData?.frames !== undefined)
+        throw new Error("no more threads");
       super(...args);
-      if (args[1]?.workerData?.frames !== undefined) this.postMessage = () => {};
+      if (args[1]?.workerData?.frames === undefined) return;
+      this.postMessage = () => {};
+      checkpoints.worker = this;
     }
   }
   return { ...actual, Worker: QuietCheckpoints };
@@ -54,5 +63,25 @@ it.effect("a write after a long read doesn't copy what the read held up", () =>
       yield* sql`INSERT INTO blobs VALUES (zeroblob(1))`;
       assert.equal(log().checkpointed, before.checkpointed);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("without the checkpoint worker the writer checkpoints as often as SQLite does", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-no-worker-" });
+    const open = SqliteClient.layer({
+      filename: path.join(directory, "state.sqlite"),
+      writerWorker: true,
+    });
+    const limit = Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA wal_autocheckpoint`);
+    yield* Effect.gen(function* () {
+      assert.deepEqual(yield* limit, [{ wal_autocheckpoint: 100_000 }]);
+      checkpoints.worker!.emit("message", { type: "failed", message: "database or disk is full" });
+      assert.deepEqual(yield* limit, [{ wal_autocheckpoint: 1000 }]);
+    }).pipe(Effect.provide(open));
+    checkpoints.refused = true;
+    assert.deepEqual(yield* limit.pipe(Effect.provide(open)), [{ wal_autocheckpoint: 1000 }]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

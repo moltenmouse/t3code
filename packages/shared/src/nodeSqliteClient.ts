@@ -827,6 +827,8 @@ const CHECKPOINT_PASSES = 10;
 // aiva P68: it was 10,000. A read that's open for some seconds holds up the checkpoints for longer than that, and the
 // first COMMIT after it then copied everything itself.
 const WRITER_BACKSTOP_FRAMES = 100_000;
+/** SQLite's own default, for a writer without the worker. */
+const SQLITE_CHECKPOINT_FRAMES = 1000;
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -883,7 +885,10 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  onStop: Effect.Effect<void>,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -919,7 +924,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     if (stopped) return;
     stopped = true;
     void worker.terminate();
-    runFork(warn(reason));
+    runFork(Effect.andThen(warn(reason), onStop));
   };
   worker.on("message", (message: { readonly type?: unknown; readonly message?: unknown }) => {
     if (message?.type === "failed") stop(String(message.message));
@@ -1105,14 +1110,15 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
-    if (checkpointAfterWrite !== undefined) {
-      yield* opened.executeUnprepared(
-        `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
-        [],
-        undefined,
+    const checkpointEvery = (frames: number) =>
+      semaphore.withPermit(
+        opened.executeUnprepared(`PRAGMA wal_autocheckpoint = ${frames}`, [], undefined),
       );
-    }
+    // aiva P68: with nobody else copying, one COMMIT in many would copy the whole backstop.
+    const alone = Effect.ignore(checkpointEvery(SQLITE_CHECKPOINT_FRAMES));
+    yield* checkpointEvery(WRITER_BACKSTOP_FRAMES);
+    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, alone);
+    if (checkpointAfterWrite === undefined) yield* alone;
   }
   const readerPool: ReaderPool = { unavailable: false, finishing: 0 };
   const readers =
