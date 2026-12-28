@@ -824,36 +824,42 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           WHERE created_at >= ${cutoff} AND created_at <= ${DateTime.formatIso(now)}
           ORDER BY rowid
           LIMIT 1
-        `;
+        `.pipe(NodeSqliteClient.readOnly);
         // Live continuations retain their preceding intent's cumulative crash budget.
-        // Separate batch statements release the write lock between batches.
-        const deleteBatch = sql<{ readonly effect_id: string }>`
-          DELETE FROM orchestration_v2_effect_outbox
-          WHERE rowid IN (
-            SELECT rowid
-            FROM orchestration_v2_effect_outbox
-            WHERE rowid < ${young?.rowid ?? Number.MAX_SAFE_INTEGER}
-              AND +status IN ('succeeded', 'cancelled')
-              AND completed_at < ${cutoff}
-              AND NOT (
-                effect_type = 'provider-runtime.continue'
-                AND EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_runs AS recovery_run
-                  WHERE recovery_run.thread_id = orchestration_v2_effect_outbox.thread_id
-                    AND recovery_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                    AND json_extract(recovery_run.payload_json, '$.restartContinuationOfRunId') =
-                      json_extract(orchestration_v2_effect_outbox.payload_json, '$.sourceRunId')
-                )
-              )
-            LIMIT ${PRUNE_BATCH_SIZE}
+        const prunable = sql`
+          +status IN ('succeeded', 'cancelled')
+          AND completed_at < ${cutoff}
+          AND NOT (
+            effect_type = 'provider-runtime.continue'
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_runs AS recovery_run
+              WHERE recovery_run.thread_id = orchestration_v2_effect_outbox.thread_id
+                AND recovery_run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                AND json_extract(recovery_run.payload_json, '$.restartContinuationOfRunId') =
+                  json_extract(orchestration_v2_effect_outbox.payload_json, '$.sourceRunId')
+            )
           )
-          RETURNING effect_id
         `;
         let pruned = 0;
+        let last = 0;
         while (true) {
-          const deleted = (yield* deleteBatch).length;
-          pruned += deleted;
-          if (deleted < PRUNE_BATCH_SIZE) return pruned;
+          // aiva P67: a reader finds them, each time from where it was: failed jobs stay, and gather in front.
+          const found = yield* sql<{ readonly rowid: number }>`
+            SELECT rowid FROM orchestration_v2_effect_outbox
+            WHERE rowid > ${last} AND rowid < ${young?.rowid ?? Number.MAX_SAFE_INTEGER} AND ${prunable}
+            ORDER BY rowid
+            LIMIT ${PRUNE_BATCH_SIZE}
+          `.pipe(NodeSqliteClient.readOnly);
+          if (found.length === 0) return pruned;
+          const rowids = found.map((row) => row.rowid);
+          last = rowids.at(-1)!;
+          // Separate batch statements release the write lock between batches.
+          pruned += (yield* sql<{ readonly effect_id: string }>`
+            DELETE FROM orchestration_v2_effect_outbox
+            WHERE ${sql.in("rowid", rowids)} AND ${prunable}
+            RETURNING effect_id
+          `).length;
+          if (found.length < PRUNE_BATCH_SIZE) return pruned;
           yield* Effect.yieldNow;
         }
       }).pipe(
