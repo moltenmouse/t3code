@@ -868,6 +868,41 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect("gets no answer of a follow-up for a child's first task", () =>
+      Effect.gen(function* () {
+        const world = yield* working("first-task", []);
+        const { threadId, taskId } = yield* world.child("ann", world.turn, "running");
+        const task = (id: string) =>
+          Effect.map(world.read(world.parent), ({ subagents }) =>
+            subagents.find((row) => row.id === id),
+          );
+        const first = (yield* world.read(threadId)).runs[0]!;
+        // What's asked before the first result is stored is still the first task's.
+        const more = yield* world.send(threadId, "parent", "The docs too.", "queue_after_active");
+        assert.isUndefined(more.delegatedTaskId);
+        yield* world.play(first, "completed", "All is built.");
+        yield* world.play(yield* world.nextStarted(first), "running");
+        assert.isNull((yield* task(taskId))!.result);
+        yield* world.play(more, "completed");
+        yield* reported(world, "All is built.");
+
+        const asked = yield* world.send(threadId, "parent", "Test it.");
+        assert.isDefined(asked.delegatedTaskId);
+        yield* world.play(asked, "running");
+        const helper = yield* world.child("helper", asked, "running");
+        yield* world.play(asked, "completed");
+        yield* world.play((yield* world.read(helper.threadId)).runs[0]!, "completed", "Half.");
+        yield* world.deliver;
+        const report = yield* world.nextStarted(asked);
+        assert.isUndefined(report.delegatedTaskId);
+        yield* world.play(report, "running");
+        yield* world.play(report, "completed", "The tests pass.");
+        yield* reported(world, "The tests pass.");
+        assert.equal((yield* task(taskId))!.result, "All is built.");
+        assert.equal((yield* task(asked.delegatedTaskId!))!.result, "The tests pass.");
+      }),
+    );
+
     it.effect("gets what a task's helper made of it, never an older task's answer", () =>
       Effect.gen(function* () {
         const world = yield* working("silent-helper", []);

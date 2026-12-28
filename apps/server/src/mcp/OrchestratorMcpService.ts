@@ -112,6 +112,7 @@ import type {
 import {
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
+  delegatedTaskOwnRuns,
   delegatedTaskRuns,
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
@@ -2011,14 +2012,7 @@ const make = Effect.gen(function* () {
     const reportRuns =
       task.result === null && taskResultRun !== undefined
         ? delegatedTaskReportRuns(
-            {
-              ...childControls,
-              runs:
-                followupRuns ??
-                childControls.runs.filter(
-                  (run) => run.delegatedTaskId === taskResultRun.delegatedTaskId,
-                ),
-            },
+            { ...childControls, runs: delegatedTaskOwnRuns(childControls.runs, followupRuns) },
             taskResultRun,
           )
         : [];
