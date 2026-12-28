@@ -2373,8 +2373,10 @@ export const layer: Layer.Layer<
         createdAt: providerThread.createdAt,
         updatedAt: now,
       };
+      // Omit delegatedCompletion; a child's report may have been claimed on the run since the start read it.
+      const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } = run;
       const runningRun: OrchestrationV2Run = {
-        ...run,
+        ...runWithoutDelegatedCompletion,
         status: "running",
         startedAt: run.startedAt ?? now,
       };

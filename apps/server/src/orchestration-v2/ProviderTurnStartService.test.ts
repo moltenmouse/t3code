@@ -1925,6 +1925,45 @@ effectIt.effect.each(["Stop", "a replacement attempt"] as const)(
   },
 );
 
+// A child that ends while its parent's turn starts puts its report on that turn; the start read the turn before.
+effectIt.effect("keeps a child's report claimed on the run after the start read it", () => {
+  const harness = makeLocalCommandHarness({
+    text: "Continue",
+    sideChat: { contextRun: "delivered" },
+  });
+  harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+  type Run = OrchestrationV2ThreadProjection["runs"][number];
+  const put = (delegatedCompletion: NonNullable<Run["delegatedCompletion"]>) => {
+    const projection = harness.projection();
+    harness.setProjection({
+      ...projection,
+      runs: projection.runs.map((run) => ({ ...run, delegatedCompletion })),
+    });
+  };
+  const claimed = {
+    disposition: "open" as const,
+    nextGeneration: 4,
+    delivery: {
+      generation: 3,
+      messageId: MessageId.make("report-3"),
+      taskIds: [NodeId.make("child-task")],
+    },
+  };
+  put({ disposition: "open", nextGeneration: 3, delivery: null });
+  const write = harness.writeIfRunCurrent.getMockImplementation()!;
+  let started: Run | undefined;
+  harness.writeIfRunCurrent.mockImplementationOnce((input) =>
+    Effect.suspend(() => {
+      put(claimed);
+      return write(input);
+    }).pipe(Effect.tap(() => Effect.sync(() => void (started = harness.projection().runs.at(-1))))),
+  );
+  return Effect.gen(function* () {
+    yield* harness.start;
+    expect(started).toMatchObject({ status: "running", delegatedCompletion: claimed });
+  });
+});
+
 effectIt.effect("preserves a replacement committed after the final pre-running start read", () => {
   const harness = makeLocalCommandHarness({ text: "Continue", missingProviderSession: true });
   const read = harness.getTurnStartContext.getMockImplementation()!;
