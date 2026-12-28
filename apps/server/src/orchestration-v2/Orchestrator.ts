@@ -17513,10 +17513,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       // A run queued behind the report can end the task without saying anything.
       const reportFrom = { ...childRun, status: outcome };
-      let reportRuns = delegatedTaskReportRuns(childControls, reportFrom);
-      if (!reportRunsRead(childControls, reportFrom, reportRuns)) {
+      const ownControls = { ...childControls, runs: ownRuns };
+      let reportRuns = delegatedTaskReportRuns(ownControls, reportFrom);
+      // aiva P65: a follow-up's runs are all read, however old; the original task's are the untagged ones.
+      if (taskRuns.length === 0 && !reportRunsRead(ownControls, reportFrom, reportRuns)) {
+        const all = yield* readAllDelegatedChildControls(childThreadId);
         reportRuns = delegatedTaskReportRuns(
-          yield* readAllDelegatedChildControls(childThreadId),
+          { ...all, runs: all.runs.filter((run) => run.delegatedTaskId === undefined) },
           reportFrom,
         );
       }

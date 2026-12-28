@@ -25,6 +25,7 @@ import * as Layer from "effect/Layer";
 import {
   makeSubagentChildThread,
   delegatedTaskProgress,
+  delegatedTaskReportRuns,
   subagentResultForRun,
   makeSubagentConversationArtifacts,
   endOrphanedNativeSubagent,
@@ -478,17 +479,13 @@ it("keeps the report when a run queued behind it ends without assistant text", (
     };
     const progress = delegatedTaskProgress(child);
     assert.equal(progress.state, "result_available");
-    assert.equal(subagentResultForRun(child, progress.resultRun!).text, "REPORT-OK");
-    // Another task's run, or one that did not complete, keeps its own outcome.
-    for (const other of [
-      { ...queued, delegatedTaskId: NodeId.make("follow-up") },
-      { ...queued, status: "interrupted" as const },
-    ]) {
-      assert.notInclude(
-        subagentResultForRun({ ...child, runs: [run, other] }, other).text,
-        "REPORT-OK",
-      );
-    }
+    const resultOf = (runs: ReadonlyArray<OrchestrationV2Run>, of: OrchestrationV2Run) =>
+      subagentResultForRun({ ...child, runs: delegatedTaskReportRuns({ ...child, runs }, of) }, of)
+        .text;
+    assert.equal(resultOf(child.runs, progress.resultRun!), "REPORT-OK");
+    // One that did not complete keeps its own outcome.
+    const other = { ...queued, status: "interrupted" as const };
+    assert.notInclude(resultOf([run, other], other), "REPORT-OK");
   }
 });
 

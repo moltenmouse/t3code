@@ -775,7 +775,8 @@ function pageIncludesTerminalTaskResult(input: {
       : input.target.runs.find((run) => run.id === transfer.sourcePoint.runId);
   if (run === undefined || !isTerminalTaskStatus(taskStatusForRun(run))) return false;
 
-  const result = subagentResultForRun(input.target, run);
+  // aiva P65: only this run's records are read, so there is no earlier report to find.
+  const result = subagentResultForRun({ ...input.target, runs: [] }, run);
   if (result.messageId === null && result.turnItemId === null) return false;
 
   const onPage = (matches: (item: OrchestratorMcpThreadTimelineItem) => boolean) =>
@@ -2009,7 +2010,17 @@ const make = Effect.gen(function* () {
     // Only the task's own result looks back for its report, and only among its own runs.
     const reportRuns =
       task.result === null && taskResultRun !== undefined
-        ? delegatedTaskReportRuns(childControls, taskResultRun)
+        ? delegatedTaskReportRuns(
+            {
+              ...childControls,
+              runs:
+                followupRuns ??
+                childControls.runs.filter(
+                  (run) => run.delegatedTaskId === taskResultRun.delegatedTaskId,
+                ),
+            },
+            taskResultRun,
+          )
         : [];
     const resultRunIds = [
       ...new Set(

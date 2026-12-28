@@ -694,6 +694,28 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     return projection.runs.find((run) => run.id === message?.runId)!;
   });
 
+  /** Claude says its background work has ended: a turn of its own, behind the one that runs. */
+  const wake = Effect.fn("reportQueue.wake")(function* (threadId: ThreadId) {
+    const messageId = MessageId.make(next("wake"));
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      createdBy: "agent",
+      creationSource: "provider",
+      commandId: CommandId.make(`provider-continuation:${messageId}`),
+      threadId,
+      messageId,
+      text: "Background task completed.",
+      notification: {
+        source: { kind: "background_task" },
+        outcome: "completed",
+        summary: "The tests ended.",
+      },
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+    });
+    return (yield* read(threadId)).runs.find((run) => run.userMessageId === messageId)!;
+  });
+
   /** Waits for t3's reactions, which run beside the test. */
   const until = <E, R>(what: string, done: Effect.Effect<boolean, E, R>) =>
     Effect.gen(function* () {
@@ -905,6 +927,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     unread,
     until,
     waitingReports,
+    wake,
     write,
   };
 });

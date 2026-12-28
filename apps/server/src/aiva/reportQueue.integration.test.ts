@@ -844,6 +844,73 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect("gets a task's answer though its last turn, after another task's, said nothing", () =>
+      Effect.gen(function* () {
+        const world = yield* working("silent-wake", ["ann"]);
+        const { threadId } = world.children[0]!;
+        const asked = yield* world.send(threadId, "parent", "Run the tests.");
+        yield* world.play(asked, "running");
+        yield* world.background(asked, true);
+        yield* world.play(asked, "completed", "The tests pass.");
+        const other = yield* world.send(threadId, "parent", "Which port?");
+        yield* world.play(other, "running");
+        const wake = yield* world.wake(threadId);
+        assert.equal(wake.delegatedTaskId, asked.delegatedTaskId);
+        yield* world.background(asked, false);
+        yield* world.play(other, "completed", "Port 1.");
+        yield* world.play(yield* world.nextStarted(other), "running");
+        yield* world.play(wake, "completed");
+        yield* reported(world, "The tests pass.");
+        assert.notInclude(
+          (yield* world.waitingReports).map(({ message }) => message.text).join(),
+          "without an assistant result",
+        );
+      }),
+    );
+
+    it.effect("gets what a task's helper made of it, never an older task's answer", () =>
+      Effect.gen(function* () {
+        const world = yield* working("silent-helper", []);
+        for (const [index, said] of ["All is built.", undefined].entries()) {
+          const { threadId } = yield* world.child(`ann${index}`, world.turn, "running");
+          const first = (yield* world.read(threadId)).runs[0]!;
+          yield* world.play(first, "completed", `First ${index}.`);
+          yield* reported(world, `First ${index}.`);
+          const asked = yield* world.send(threadId, "parent", "Build it.");
+          const taskId = asked.delegatedTaskId!;
+          yield* world.play(asked, "running");
+          const helper = yield* world.child(`helper${index}`, asked, "running");
+          yield* world.play(asked, "completed", said && "Waiting for the other half.");
+          yield* world.play((yield* world.read(helper.threadId)).runs[0]!, "completed", "Half.");
+          yield* world.deliver;
+          // The helper's report starts this one; no task is written on it.
+          const report = yield* world.nextStarted(asked);
+          assert.isUndefined(report.delegatedTaskId);
+          yield* world.play(report, "running");
+          if (said !== undefined) {
+            yield* world.background(report, true);
+            const wake = yield* world.wake(threadId);
+            assert.equal(wake.delegatedTaskId, taskId);
+            yield* world.background(report, false);
+            yield* world.play(report, "completed", said);
+            yield* world.play(yield* world.nextStarted(report), "running");
+            yield* world.play(wake, "completed");
+          } else yield* world.play(report, "completed");
+          const task = world
+            .read(world.parent)
+            .pipe(Effect.map(({ subagents }) => subagents.find((row) => row.id === taskId)!));
+          yield* world.until(
+            "the task ends",
+            Effect.map(task, (row) => row.result !== null),
+          );
+          assert.equal(
+            (yield* task).result,
+            said ?? "Child task completed without an assistant result.",
+          );
+        }
+      }),
+    );
+
     it.effect("still stops a task that no turn has any more, and only that", () =>
       Effect.gen(function* () {
         const world = yield* working("lost-task", ["ann", "bob"]);
