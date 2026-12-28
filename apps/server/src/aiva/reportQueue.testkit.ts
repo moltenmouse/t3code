@@ -90,12 +90,20 @@ export const otherAccount = {
   model: "auto",
 } satisfies ModelSelection;
 
+/** A model a running turn can't change to: it refuses a message that asks for it. */
+export const refusedModel = "refused";
+
 const driver = ProviderDriverKind.make("codex");
 const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
-  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+  planSelectionTransition: ({ target }: { readonly target: ModelSelection }) =>
+    Effect.succeed(
+      target.model === refusedModel
+        ? { type: "reject", reason: "Not in a running session." }
+        : { type: "apply_on_next_turn" },
+    ),
   // Enough of a session for t3 to take a steer; nothing runs in it.
   openSession: (input: { readonly providerSessionId: ProviderSessionId }) =>
     DateTime.now.pipe(
@@ -211,7 +219,7 @@ const makeLayer = <E, R>(layerDatabase: Layer.Layer<SqlClient.SqlClient, E, R>) 
     Layer.provide(layerDatabase),
     Layer.provide(layerCheckpointStoreTest),
     Layer.provide(layerServerConfig),
-    Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+    Layer.provideMerge(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
     Layer.provide(layerTestProviderInstanceRegistry),
     Layer.provide(layerPlatformTest),
   );
@@ -234,6 +242,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
   const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+  const settings = yield* ServerSettings.ServerSettingsService;
   const threadIds: Array<ThreadId> = [];
   const parent = ThreadId.make(`thread:${name}`);
   const projectId = ProjectId.make(`project:${name}`);
@@ -840,6 +849,13 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     });
   /** Whether what `during` was given has happened. */
   const happened = Effect.sync(() => meanwhile === undefined);
+  /** A person switches an agent on or off for this project. */
+  const switchAgent = ({ instanceId }: ModelSelection, enabled: boolean) =>
+    settings.updateSettings({
+      projectSettingsOverrides: {
+        [projectId]: { providerInstances: { [instanceId]: { enabled } } },
+      },
+    });
   /** t3 starts again: turns that ran are cut off, and the queue goes on. */
   const restart = Effect.gen(function* () {
     yield* recovery.recover;
@@ -924,6 +940,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     send,
     steer,
     stopped,
+    switchAgent,
     unread,
     until,
     waitingReports,
