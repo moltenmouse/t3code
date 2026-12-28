@@ -401,6 +401,68 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
       }),
     );
 
+    it.effect.each(["the last one", "the one before", "an earlier turn's", "none"] as const)(
+      "takes a person's messages into a turn that starts if they name one of it (%s)",
+      (named) =>
+        Effect.gen(function* () {
+          const world = yield* working(`joins-${named.replaceAll(/\W/g, "-")}`, []);
+          yield* world.play(world.turn, "completed", "Done.");
+          const turn = yield* world.send(world.parent, "person", "One.");
+          assert.equal(turn.status, "starting");
+          const write = (text: string, before: MessageId) => {
+            const joinsTurnOf = {
+              "the last one": before,
+              "the one before": turn.userMessageId,
+              "an earlier turn's": world.turn.userMessageId,
+              none: undefined,
+            }[named];
+            const messageId = MessageId.make(`message:${world.parent}:${text}`);
+            return world.orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: world.commandId(),
+                threadId: world.parent,
+                messageId,
+                text,
+                attachments: [],
+                deliveryIntent: "auto",
+                ...(joinsTurnOf === undefined ? {} : { joinsTurnOf }),
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              })
+              .pipe(Effect.as(messageId));
+          };
+          const two = yield* write("Two.", turn.userMessageId);
+          const three = yield* write("Three.", two);
+          const compact = yield* write("/compact", three);
+          const runOf = (id: MessageId) =>
+            world
+              .read(world.parent)
+              .pipe(Effect.map(({ messages }) => messages.find((row) => row.id === id)?.runId));
+          assert.notEqual(yield* runOf(two), turn.id);
+          yield* world.play(turn, "running");
+          yield* world.open(turn);
+          // The next one goes straight into the turn that runs now.
+          const four = yield* write("Four.", compact);
+          yield* world.until(
+            "the fourth is in",
+            runOf(four).pipe(Effect.map((id) => id === turn.id)),
+          );
+          assert.notEqual(yield* runOf(compact), turn.id);
+          const written = (yield* world.read(world.parent)).turnItems
+            .filter((item) => item.type === "user_message" && item.runId === turn.id)
+            .toSorted((x, y) => x.ordinal - y.ordinal)
+            .map((item) => (item.type === "user_message" ? item.text : ""));
+          assert.deepEqual(
+            written,
+            named === "the last one" || named === "the one before"
+              ? ["One.", "Two.", "Three.", "Four."]
+              : ["One.", "Four."],
+          );
+        }),
+    );
+
     it.effect("has a person's messages in the order they sent them, however fast", () =>
       Effect.gen(function* () {
         const world = yield* makeWorld("fast");

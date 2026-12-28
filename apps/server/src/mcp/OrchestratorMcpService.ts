@@ -1089,6 +1089,8 @@ function threadDetail(
   nowMs: number,
   firstPage: boolean,
 ): OrchestratorMcpThreadDetail {
+  const activeRunId = detailActiveRunId(shell, projection);
+  const run = projection.runs.find((row) => row.id === (activeRunId ?? shell.latestRunId));
   return {
     threadId: projection.thread.id,
     projectId: projection.thread.projectId,
@@ -1098,7 +1100,8 @@ function threadDetail(
     creationSource: projection.thread.creationSource,
     status: threadStatus(shell),
     latestRunId: shell.latestRunId,
-    activeRunId: detailActiveRunId(shell, projection),
+    activeRunId,
+    ...(run === undefined ? {} : { runMessageId: run.userMessageId }),
     providerInstanceId: projection.thread.modelSelection.instanceId,
     model: projection.thread.modelSelection.model,
     runtimeMode: projection.thread.runtimeMode,

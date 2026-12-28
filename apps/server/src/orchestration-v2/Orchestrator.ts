@@ -9344,16 +9344,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .get(target.providerInstanceId)
             .pipe(mapDispatchError(command));
           const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
-          yield* commandPolicy
+          const accepts = commandPolicy
             .decideSteeringExecution({
               commandId: command.commandId,
               threadId: command.threadId,
               providerInstanceId: target.providerInstanceId,
               capabilities,
             })
-            .pipe(mapDispatchError(command));
-          yield* ensureSteeringMessage(command, command);
-          steerWhenReadyRunId = target.id;
+            .pipe(
+              mapDispatchError(command),
+              Effect.andThen(ensureSteeringMessage(command, command)),
+              Effect.as(true),
+            );
+          // aiva P70: one that only asked to join this turn and can't go into it waits for its own.
+          if (
+            command.joinsTurnOf === undefined
+              ? yield* accepts
+              : yield* accepts.pipe(Effect.orElseSucceed(() => false))
+          )
+            steerWhenReadyRunId = target.id;
           dispatchMode = { type: "queue_after_active" };
         }
       }

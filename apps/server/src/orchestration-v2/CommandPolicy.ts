@@ -1,4 +1,5 @@
 import {
+  type MessageId,
   type ChatAttachment,
   CommandId,
   type OrchestrationV2Command,
@@ -106,13 +107,14 @@ export function resolveMessageDispatch(
   projection: OrchestrationV2ThreadProjection,
   message: Pick<
     Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
-    "dispatchMode" | "deliveryIntent" | "text" | "attachments"
+    "dispatchMode" | "deliveryIntent" | "joinsTurnOf" | "text" | "attachments"
   >,
 ): MessageDispatchMode {
   const mode = resolveMessageDispatchIntent(
     projection,
     message.dispatchMode,
     message.deliveryIntent,
+    message.joinsTurnOf,
   );
   // A provider runs a steered command in place of the turn's task, so commands wait.
   return mode.type === "steer_active" && isSlashCommand(message)
@@ -125,8 +127,9 @@ export function resolveMessageDispatchIntent(
   projection: OrchestrationV2ThreadProjection,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
+  joinsTurnOf?: MessageId,
 ): MessageDispatchMode {
-  const mode = resolveDeliveryIntent(projection, requestedMode, deliveryIntent);
+  const mode = resolveDeliveryIntent(projection, requestedMode, deliveryIntent, joinsTurnOf);
   if (mode.type !== "steer_active") return mode;
   // Compaction and sign-out cannot accept steers; queue follow-ups.
   const target = projection.runs.find((run) => run.id === mode.targetRunId);
@@ -207,6 +210,7 @@ function resolveDeliveryIntent(
   projection: OrchestrationV2ThreadProjection,
   requestedMode: MessageDispatchMode,
   deliveryIntent?: "auto" | "steer" | "restart",
+  joinsTurnOf?: MessageId,
 ): MessageDispatchMode {
   if (deliveryIntent === undefined) return requestedMode;
 
@@ -217,6 +221,18 @@ function resolveDeliveryIntent(
   }
   if (deliveryIntent === "restart") {
     return { type: "restart_active", targetRunId: activeRun.id };
+  }
+  // aiva P70: it names the message that opened the turn that starts, or one that waits to go into it. It waits for that
+  // turn too then, or the next one, which finds the turn running, would overtake it.
+  if (
+    projection.runs.some(
+      (run) =>
+        run.userMessageId === joinsTurnOf &&
+        (run.id === activeRun.id || run.steerWhenReadyRunId === activeRun.id),
+    ) &&
+    !projection.providerTurns.some((turn) => turn.runAttemptId === activeRun.activeAttemptId)
+  ) {
+    return { type: "steer_active", targetRunId: activeRun.id };
   }
   // A run can be active before its provider turn starts or after it finishes.
   // Queue automatic input in those gaps so steering cannot reject the message.
