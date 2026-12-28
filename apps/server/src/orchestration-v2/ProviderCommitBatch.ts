@@ -77,6 +77,8 @@ interface StreamState {
   /** Queued snapshots not yet taken into a batch, in stream order. */
   readonly jobs: Array<Job>;
   unsettled: number;
+  /** aiva P64: events read from the source and not yet dealt with, controls included. */
+  received: number;
   servedAt: number;
   /** A control, failure or EOF of this stream waits for its queued snapshots. */
   finishing: boolean;
@@ -430,21 +432,29 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     canBatch: Effect.Effect<boolean, never, R2> = Effect.succeed(true),
     priority?: StreamPriority,
   ) {
-    if (!enabled)
-      return yield* source.pipe(
-        Stream.mapEffect((event) => process(event).pipe(Effect.andThen(after))),
-        Stream.takeUntil(Boolean),
-        Stream.runDrain,
-      );
     const stream: StreamState = {
       owner: { active: true },
       priority,
       jobs: [],
       unsettled: 0,
+      received: 0,
       servedAt: 0,
       finishing: false,
     };
     streams.add(stream);
+    if (!enabled)
+      return yield* source.pipe(
+        Stream.mapEffect((event) => {
+          stream.received++;
+          return process(event).pipe(
+            Effect.andThen(after),
+            Effect.ensuring(Effect.sync(() => stream.received--)),
+          );
+        }),
+        Stream.takeUntil(Boolean),
+        Stream.runDrain,
+        Effect.ensuring(Effect.sync(() => streams.delete(stream))),
+      );
     const signals = source.pipe(
       Stream.map((event) => ({ _tag: "Event" as const, event })),
       Stream.catchCause((cause) => Stream.succeed({ _tag: "Failure" as const, cause })),
@@ -456,6 +466,7 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
     yield* signals.pipe(
       Stream.mapEffect((signal) =>
         Effect.gen(function* () {
+          stream.received++;
           yield* resume;
           const processed = yield* Deferred.make<void>();
           let reply: Effect.Effect<boolean, E | E2 | CommitBatchError, R2>;
@@ -500,7 +511,12 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
               if (stop) stream.owner.active = false;
             }),
           ),
-          Effect.ensuring(Deferred.succeed(processed, undefined)),
+          Effect.ensuring(
+            Effect.suspend(() => {
+              stream.received--;
+              return Deferred.succeed(processed, undefined);
+            }),
+          ),
         ),
       ),
       Stream.takeUntil(Boolean),
@@ -514,5 +530,12 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
       ),
     );
   });
-  return { barrier, consume };
+  /** aiva P64: whether events of the thread's own turns still wait to be stored. */
+  const waiting = (threadId: string) =>
+    Effect.sync(() =>
+      Array.from(streams).some(
+        (stream) => stream.priority?.threadId === threadId && stream.received > 0,
+      ),
+    );
+  return { barrier, consume, waiting };
 });

@@ -461,6 +461,40 @@ it.effect("a turn put back to starting isn't ended before its answer is stored",
   ),
 );
 
+it.effect("28 December: a turn whose answer t3 stores minutes late isn't ended before it", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      const { task, reports } = yield* openTask(t3);
+      yield* t3.dispatch("second");
+      yield* t3.dispatch("third");
+      const { runs } = yield* t3.projection;
+      const second = runs.find((run) => run.userMessageId === "second")!;
+      const third = runs.find((run) => run.userMessageId === "third")!;
+      const held = yield* Deferred.make<void>();
+      const holds = yield* Deferred.make<void>();
+      t3.duringWithdrawal(Effect.andThen(Deferred.succeed(holds, undefined), Deferred.await(held)));
+      const withdrawal = yield* Effect.forkChild(t3.withdraw(third.id));
+      yield* Deferred.await(holds);
+      yield* t3.settle;
+      yield* t3.claude(t3.answers("The answer."), result(), state("idle"));
+      yield* TestClock.adjust("5 minutes");
+      yield* t3.settleLocked;
+      assert.lengthOf(yield* reports, 0);
+
+      yield* Deferred.succeed(held, undefined);
+      yield* Fiber.join(withdrawal);
+      yield* t3.settle;
+      yield* TestClock.adjust("1 minute");
+      yield* t3.settle;
+      const after = yield* t3.projection;
+      assert.equal(after.runs.find((run) => run.id === second.id)?.status, "completed");
+      assert.equal((yield* task).result, "The answer.");
+      assert.lengthOf(yield* reports, 1);
+      assert.include((yield* reports)[0], "The answer.");
+    }),
+  ),
+);
+
 it.effect("a turn put back to starting that hits its limit keeps the error t3 stored", () =>
   inWorld((t3) =>
     Effect.gen(function* () {

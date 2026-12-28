@@ -105,6 +105,9 @@ export interface EventSinkV2Shape {
     R | R2
   >;
 
+  /** aiva P64: whether what a provider said in the thread's own turns still waits to be stored. */
+  readonly providerEventsWaiting: (threadId: ThreadId) => Effect.Effect<boolean>;
+
   /** Normalize and persist an ordered group against one transaction; publish after its commit. */
   readonly withProviderBatch: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
@@ -1236,6 +1239,7 @@ const layerBase: Layer.Layer<
 
     return EventSinkV2.of({
       consumeProviderEvents: coordinator.consume,
+      providerEventsWaiting: coordinator.waiting,
       withProviderBatch,
       write: (input) =>
         writeEffect({ ...input, effects: [] }).pipe(

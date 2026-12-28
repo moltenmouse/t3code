@@ -63,7 +63,14 @@ export const layerEndedTurns = Layer.effect(
  * wait. The later ones are for a t3 that's behind.
  */
 const CHECKS = ["2 seconds", "5 seconds", "10 seconds", "15 seconds", "30 seconds"] as const;
-const RETRY_LAST = "30 seconds";
+const LOOK_AGAIN = "30 seconds";
+/**
+ * P64: how many more looks a turn gets while t3 still has its events to store: an hour. A t3 that's behind has needed 11
+ * minutes, so this is only for an event that never gets through, whose turn would stay open until t3 restarts.
+ */
+const LOOKS_WHILE_WAITING = 120;
+/** A turn that isn't stored as ended yet is left as it is, ended unless its events still wait, or ended anyway. */
+type Look = "leave" | "end" | "end anyway";
 
 type Terminal = EndedTurn["terminal"]["status"];
 const isTerminal = (status: string): status is Terminal =>
@@ -81,7 +88,9 @@ const make = Effect.gen(function* () {
   const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
 
   /** Ends the turn's run if t3 still has it open. `false`: t3 hasn't written the turn's end yet. */
-  const settle = Effect.fn("aiva.missedTurnEnd.settle")(function* (turn: EndedTurn, last: boolean) {
+  const settle = Effect.fn("aiva.missedTurnEnd.settle")(function* (turn: EndedTurn, look: Look) {
+    // Asked before the records are read: what t3 stores in between is in them.
+    const waiting = yield* eventSink.providerEventsWaiting(turn.threadId);
     const records = yield* projections.getRunProviderRecords(
       turn.threadId,
       turn.runId,
@@ -151,7 +160,7 @@ const make = Effect.gen(function* () {
       isTerminal(providerTurn.status) &&
       providerThread !== undefined &&
       DateTime.isGreaterThanOrEqualTo(providerThread.updatedAt, providerTurn.completedAt);
-    if (!last && !refused) return false;
+    if (look === "leave" && !refused) return false;
     const scopeId = rootNode?.checkpointScopeId ?? null;
     if (rootNode === undefined || providerThread === undefined || scopeId === null) return true;
     const { scope } = yield* projections.getCheckpointCaptureContext(turn.threadId, {
@@ -169,7 +178,11 @@ const make = Effect.gen(function* () {
       (item) => item.providerTurnId === turn.terminal.providerTurnId,
     );
     // The one thing stored after those two.
-    if (!last && turn.terminal.status === "failed" && !failureItemPersisted) return false;
+    const failureMissing = turn.terminal.status === "failed" && !failureItemPersisted;
+    if (look === "leave" && failureMissing) return false;
+    // Ended now, the turn would be reported without the answer that's still to be stored.
+    const turnStored = providerTurn !== undefined && isTerminal(providerTurn.status);
+    if (look === "end" && waiting && (!turnStored || failureMissing)) return false;
     const ended = yield* runExecution.writeMissedEnd({
       run,
       rootNode,
@@ -201,26 +214,38 @@ const make = Effect.gen(function* () {
     });
 
   /** `true`: nothing more to check. */
-  const settled = (turn: EndedTurn, last: boolean) =>
-    settle(turn, last).pipe(
+  const settled = (turn: EndedTurn, look: Look) =>
+    settle(turn, look).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("aiva.missed-turn-end.check-failed", {
           threadId: turn.threadId,
           runId: turn.runId,
           cause,
-        }).pipe(Effect.as(false)),
+        }).pipe(Effect.as("failed" as const)),
       ),
     );
 
   return {
     check: Effect.fn("aiva.missedTurnEnd.check")(function* (turn: EndedTurn) {
-      for (const [index, wait] of CHECKS.entries()) {
-        yield* Effect.sleep(wait);
-        if (yield* settled(turn, index >= CHECKS.length - 1)) return;
+      let failed = false;
+      for (let look = 1; ; look++) {
+        const early = CHECKS[look - 1];
+        yield* Effect.sleep(early ?? LOOK_AGAIN);
+        const done = yield* settled(
+          turn,
+          look < CHECKS.length
+            ? "leave"
+            : look < CHECKS.length + LOOKS_WHILE_WAITING
+              ? "end"
+              : "end anyway",
+        );
+        if (done === true) return;
+        if (done === "failed" && look >= CHECKS.length) {
+          // One more try, and no more.
+          if (failed) return;
+          failed = true;
+        }
       }
-      // Only a last check that failed gets here.
-      yield* Effect.sleep(RETRY_LAST);
-      yield* settled(turn, true);
     }),
   };
 });
