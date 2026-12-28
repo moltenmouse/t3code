@@ -450,7 +450,7 @@ export const layerExecutor: Layer.Layer<
                         ...(message.context ? { context: message.context } : {}),
                         attachments: message.attachments,
                         // aiva P23: the steer carried the thread's pick of the moment, not its own.
-                        ...(error.steerDeclined &&
+                        ...(followsRun &&
                         effect.request.modelSelection !== undefined &&
                         message.followsThreadSelection !== true
                           ? { modelSelection: effect.request.modelSelection }

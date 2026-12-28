@@ -1405,6 +1405,16 @@ function queuedRunCancellationEvents(
   return events;
 }
 
+/** The place of a steered message that gets a turn of its own: after what was queued by then, or before it if it waited itself. */
+function followUpAfterRunOrdinal(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  messageId: MessageId,
+  queuedByThen = Math.max(...runs.map((run) => run.ordinal)),
+): number {
+  const own = runs.filter((run) => run.userMessageId === messageId).map((run) => run.ordinal - 1);
+  return Math.max(0, Math.min(queuedByThen, ...own));
+}
+
 function latestStartedRun(runs: ReadonlyArray<OrchestrationV2Run>): OrchestrationV2Run | undefined {
   return runs
     .filter((run) => run.status !== "queued")
@@ -4222,12 +4232,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const requeueUnreadSteers = Effect.fn("Orchestrator.requeueUnreadSteers")(function* (
     threadId: ThreadId,
-    runIds?: ReadonlyArray<RunId>,
   ) {
     const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
       turnItemTypes: ["user_message"],
       turnItemStatuses: ["pending"],
-      ...(runIds === undefined ? {} : { turnItemRunIds: runIds }),
     });
     const unread = turnItems.filter(
       (item) =>
@@ -4306,15 +4314,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* effectOutbox.firstSteer(threadId, message.id),
       )?.request;
       const steer = firstSteer?.type === "provider-turn.steer" ? firstSteer : undefined;
-      const afterRunOrdinal = Math.max(
-        0,
-        Math.min(
-          steer?.steerFollowUpAfterRunOrdinal ??
-            Math.max(...projection.runs.map((candidate) => candidate.ordinal)),
-          ...projection.runs.flatMap((candidate) =>
-            candidate.userMessageId === message.id ? [candidate.ordinal - 1] : [],
-          ),
-        ),
+      const afterRunOrdinal = followUpAfterRunOrdinal(
+        projection.runs,
+        message.id,
+        steer?.steerFollowUpAfterRunOrdinal,
       );
       placed.push({ item, run, message, steer, afterRunOrdinal });
     }
@@ -8063,9 +8066,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerTurnId: providerTurn.id,
             messageId: input.messageId,
             ...(steerCarriesSelection ? { modelSelection: input.modelSelection } : {}),
-            steerFollowUpAfterRunOrdinal: Math.max(
-              0,
-              ...input.projection.runs.map((run) => run.ordinal),
+            steerFollowUpAfterRunOrdinal: followUpAfterRunOrdinal(
+              input.projection.runs,
+              input.messageId,
             ),
           },
         } satisfies PendingOrchestrationEffectV2,
@@ -9344,6 +9347,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             .get(target.providerInstanceId)
             .pipe(mapDispatchError(command));
           const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+          // aiva P70: to join a turn is never to cut it off, for an agent that takes a message only that way or for a
+          // pick or a file it takes only so.
+          const keepsRunning =
+            capabilities.turns.supportsActiveSteering &&
+            (command.attachments.length === 0 ||
+              capabilities.turns.activeSteeringAcceptsAttachments !== false) &&
+            modelSelectionsEqual(target.modelSelection, modelSelection);
           const accepts = commandPolicy
             .decideSteeringExecution({
               commandId: command.commandId,
@@ -9360,7 +9370,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             command.joinsTurnOf === undefined
               ? yield* accepts
-              : yield* accepts.pipe(Effect.orElseSucceed(() => false))
+              : keepsRunning && (yield* accepts.pipe(Effect.orElseSucceed(() => false)))
           )
             steerWhenReadyRunId = target.id;
           dispatchMode = { type: "queue_after_active" };
@@ -19501,7 +19511,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : Effect.void
             ).pipe(
               Effect.andThen(
-                requeueUnreadSteers(threadId, [run.id]).pipe(
+                // Not only this run's: one a waiting message left as it went into a turn that has ended since
+                // starts the queue too.
+                requeueUnreadSteers(threadId).pipe(
                   Effect.andThen(aivaKeepUnreadReports(threadId, run)),
                   Effect.catchCause((cause) =>
                     Effect.logWarning("Failed to read unread steers", { threadId, cause }),

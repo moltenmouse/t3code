@@ -80,12 +80,23 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
           const turn = yield* world.send(world.parent, "person", "One.");
           yield* world.play(turn, "running");
           yield* world.open(turn);
-          yield* world.send(world.parent, "person", "Two.", { steer: turn.id });
+          yield* world.send(world.parent, "person", "Two.", { steer: turn.id }, "gpt-5.5");
+          // Its own pick stays, whatever the session is switched to since.
+          yield* world.orchestrator.dispatch({
+            type: "thread.model-selection.set",
+            commandId: world.commandId(),
+            threadId: world.parent,
+            modelSelection: turn.modelSelection,
+          });
           yield* world.unread(turn, "Two.");
+          if (first === "worker") {
+            yield* world.closed(turn);
+            yield* world.deliver;
+          }
           yield* world.play(turn, "completed", "Did one.");
-          if (first === "worker") yield* world.deliver;
           const next = yield* world.nextStarted(turn);
           assert.equal(yield* textOf(world, next), "Two.");
+          assert.equal(next.modelSelection.model, "gpt-5.5");
           yield* world.play(next, "running");
           yield* world.deliver;
           yield* world.play(next, "completed", "Did two.");
@@ -95,6 +106,39 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
             runs.map((run) => run.userMessageId),
             [turn.userMessageId, next.userMessageId],
           );
+        }),
+    );
+
+    it.effect.each(["end", "worker"] as const)(
+      "keeps the place of a waiting message sent into a turn that didn't read it, when the %s sees it first",
+      (first) =>
+        Effect.gen(function* () {
+          const world = yield* makeWorld(`place-${first}`);
+          const turn = yield* world.send(world.parent, "person", "One.");
+          yield* world.play(turn, "running");
+          yield* world.open(turn);
+          const two = yield* world.send(world.parent, "person", "Two.", "queue_after_active");
+          yield* world.send(world.parent, "person", "/compact", "queue_after_active");
+          yield* world.orchestrator.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: world.commandId(),
+            threadId: world.parent,
+            queuedRunId: two.id,
+            targetRunId: turn.id,
+          });
+          yield* world.unread(turn, "Two.");
+          if (first === "worker") {
+            yield* world.closed(turn);
+            yield* world.deliver;
+          }
+          yield* world.play(turn, "completed", "Did one.");
+          const next = yield* world.nextStarted(turn);
+          assert.equal(yield* textOf(world, next), "Two.");
+          const waiting = (yield* world.read(world.parent)).runs.filter(
+            (run) => run.status === "queued",
+          );
+          assert.equal(waiting.length, 1);
+          assert.equal(yield* textOf(world, waiting[0]!), "/compact");
         }),
     );
 
@@ -460,6 +504,41 @@ it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices:
               ? ["One.", "Two.", "Three.", "Four."]
               : ["One.", "Four."],
           );
+        }),
+    );
+
+    it.effect.each(["its agent would start again for it", "it picks a model"] as const)(
+      "has a message that asked to join a starting turn wait for its own when %s",
+      (why) =>
+        Effect.gen(function* () {
+          const world = yield* working(`waits-${why.replaceAll(/\W/g, "-")}`, []);
+          yield* world.play(world.turn, "completed", "Done.");
+          const turn = yield* world.send(world.parent, "person", "One.");
+          if (why === "its agent would start again for it") yield* world.onlyRestarts;
+          yield* world.orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: world.commandId(),
+            threadId: world.parent,
+            messageId: MessageId.make(`message:${world.parent}:two`),
+            text: "Two.",
+            attachments: [],
+            deliveryIntent: "auto",
+            joinsTurnOf: turn.userMessageId,
+            ...(why === "it picks a model"
+              ? { modelSelection: { ...turn.modelSelection, model: "gpt-5.5" } }
+              : {}),
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* world.play(turn, "running");
+          yield* world.open(turn);
+          yield* world.deliver;
+          const { attempts, runs } = yield* world.read(world.parent);
+          assert.equal(runs.find((run) => run.id === turn.id)?.status, "running");
+          assert.equal(attempts.filter((attempt) => attempt.runId === turn.id).length, 1);
+          yield* world.play(turn, "completed", "Did one.");
+          assert.equal(yield* textOf(world, yield* world.nextStarted(turn)), "Two.");
         }),
     );
 
