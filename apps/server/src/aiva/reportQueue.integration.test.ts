@@ -71,6 +71,56 @@ const reported = (world: World, text: string) =>
 it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices: true })(
   "a busy parent",
   (it) => {
+    // AIV-1014: the start wrote the turn back as it had read it, and wiped a report noted on it since.
+    it.effect("is told of a child that ended while its own turn failed to start", () =>
+      Effect.gen(function* () {
+        const world = yield* working("start-failed", ["ann"]);
+        const { threadId } = world.children[0]!;
+        yield* world.play(world.turn, "completed", "Done.");
+        const turn = yield* world.send(world.parent, "person", "Go on.");
+        // It starts again, as after a restart of t3: a report was noted on it and read before.
+        yield* world.write([
+          {
+            type: "run.updated" as const,
+            threadId: world.parent,
+            runId: turn.id,
+            occurredAt: turn.requestedAt,
+            payload: {
+              ...turn,
+              delegatedCompletion: { disposition: "open", nextGeneration: 2, delivery: null },
+            },
+          },
+        ]);
+        const task = yield* world.send(threadId, "parent", "Look at it.");
+        yield* world.play(task, "running");
+        yield* world.drop(threadId, "provider-turn.start");
+        const turnNow = world
+          .read(world.parent)
+          .pipe(Effect.map(({ runs }) => runs.find((run) => run.id === turn.id)!));
+        // Ann's is noted on the turn after the start read it, and goes into the queue after the start's write.
+        yield* world.holdReportsFor(
+          world.until(
+            "the start failed",
+            turnNow.pipe(Effect.map(({ status }) => status === "failed")),
+          ),
+        );
+        yield* world.during(
+          Effect.gen(function* () {
+            yield* world.play(task, "completed", "Ann looked at it.");
+            yield* world.until(
+              "Ann's report is noted",
+              turnNow.pipe(Effect.map((run) => run.delegatedCompletion?.delivery != null)),
+            );
+          }),
+        );
+        yield* world.work;
+        assert.isTrue(yield* world.happened);
+        assert.equal((yield* turnNow).status, "failed");
+        const told = yield* world.nextStarted(turn);
+        assert.include(yield* textOf(world, told), "Ann looked at it.");
+      }),
+    );
+
     it.effect("isn't told of a child's turn for mail from others, and is of every other one", () =>
       Effect.gen(function* () {
         const world = yield* working("quiet", ["ann", "bob"]);

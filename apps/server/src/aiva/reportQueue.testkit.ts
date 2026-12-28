@@ -224,10 +224,20 @@ const makeLayer = <E, R>(layerDatabase: Layer.Layer<SqlClient.SqlClient, E, R>) 
     Layer.provide(layerPlatformTest),
   );
 
+/** What the worker that sends a parent its reports waits for before it takes the next one on. */
+let heldUp: Effect.Effect<unknown> = Effect.void;
+const layerContinuationRequests = Layer.effect(
+  ProviderContinuationRequests.ProviderContinuationRequests,
+  Effect.map(ProviderContinuationRequests.ProviderContinuationRequests, (requests) => ({
+    ...requests,
+    take: requests.take.pipe(Effect.tap(() => Effect.suspend(() => heldUp))),
+  })),
+).pipe(Layer.provide(ProviderContinuationRequests.layer));
+
 /** The orchestrator, with t3's own worker that sends a parent its reports. */
 export const layerReportQueue = <E, R>(database: Layer.Layer<SqlClient.SqlClient, E, R>) =>
   ProviderContinuationService.layer.pipe(
-    Layer.provide(Layer.merge(ProviderContinuationRequests.layer, IdAllocator.layer)),
+    Layer.provide(Layer.merge(layerContinuationRequests, IdAllocator.layer)),
     Layer.provideMerge(makeLayer(database)),
   );
 
@@ -762,6 +772,9 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     while (yield* worker.runOnce()) yield* startNone;
   });
 
+  /** t3's worker does the next thing it has to. A turn it starts fails: the project's folder isn't there. */
+  const work = worker.runOnce();
+
   /** A live provider turn for a run that runs. */
   const open = Effect.fn("reportQueue.open")(function* (run: OrchestrationV2Run) {
     const { threadId } = run;
@@ -847,6 +860,11 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     Effect.sync(() => {
       meanwhile = Effect.orDie(event);
     });
+  /** Reports noted on a turn don't go into the parent's queue until `event` has happened. */
+  const holdReportsFor = <E>(event: Effect.Effect<unknown, E>) =>
+    Effect.sync(() => {
+      heldUp = Effect.orDie(event).pipe(Effect.andThen(Effect.sync(() => (heldUp = Effect.void))));
+    });
   /** Whether what `during` was given has happened. */
   const happened = Effect.sync(() => meanwhile === undefined);
   /** A person switches an agent on or off for this project. */
@@ -925,6 +943,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     drop,
     during,
     happened,
+    holdReportsFor,
     lostTask,
     nextStarted,
     open,
@@ -945,6 +964,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     until,
     waitingReports,
     wake,
+    work,
     write,
   };
 });

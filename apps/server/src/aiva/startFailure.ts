@@ -105,9 +105,11 @@ export const aivaFailUnstartedRun = Effect.fn("aiva.failUnstartedRun")(function*
     title: "Provider turn failed to start",
     failure: makeProviderFailure({ cause: input.error, class: "provider_error" }),
   };
+  // Without its delegated completion, so a child's report claimed on the run since it was read stays.
+  const { delegatedCompletion: _delegatedCompletion, ...stored } = run;
   const payloads = [
     { type: "turn-item.updated", payload: item },
-    { type: "run.updated", payload: { ...run, status: "failed", completedAt: now } },
+    { type: "run.updated", payload: { ...stored, status: "failed", completedAt: now } },
     { type: "run-attempt.updated", payload: { ...attempt, status: "failed", completedAt: now } },
     { type: "node.updated", payload: { ...rootNode, status: "failed", completedAt: now } },
   ] as const;
