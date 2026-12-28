@@ -182,7 +182,8 @@ export type OrchestrationEffectStatusV2 = typeof OrchestrationEffectStatusV2.Typ
 
 /** Receipts deduplicate retries, and restart re-enqueues need far less than a week. Retain failed rows to keep deleted-thread worktrees. */
 export const SETTLED_EFFECT_RETENTION = Duration.days(7);
-const PRUNE_BATCH_SIZE = 500;
+// aiva P67: 500 held the store for over a second when their pages weren't in memory.
+const PRUNE_BATCH_SIZE = 50;
 
 export interface OrchestrationEffectV2 {
   readonly id: string;
@@ -816,6 +817,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         const cutoff = DateTime.formatIso(
           DateTime.subtractDuration(yield* DateTime.now, SETTLED_EFFECT_RETENTION),
         );
+        // aiva P67: jobs lie in the order they were made, so the old ones are in front of the first young one. By
+        // their status SQLite read every job of the last 7 days to find them; the plus keeps it from that index.
+        const [young] = yield* sql<{ readonly rowid: number }>`
+          SELECT rowid FROM orchestration_v2_effect_outbox
+          WHERE created_at >= ${cutoff}
+          ORDER BY rowid
+          LIMIT 1
+        `;
         // Live continuations retain their preceding intent's cumulative crash budget.
         // Separate batch statements release the write lock between batches.
         const deleteBatch = sql<{ readonly effect_id: string }>`
@@ -823,7 +832,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           WHERE rowid IN (
             SELECT rowid
             FROM orchestration_v2_effect_outbox
-            WHERE status IN ('succeeded', 'cancelled')
+            WHERE rowid < ${young?.rowid ?? Number.MAX_SAFE_INTEGER}
+              AND +status IN ('succeeded', 'cancelled')
               AND completed_at < ${cutoff}
               AND NOT (
                 effect_type = 'provider-runtime.continue'
