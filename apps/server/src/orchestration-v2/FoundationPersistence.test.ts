@@ -2957,7 +2957,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           completedAgo === null
             ? null
             : DateTime.formatIso(DateTime.subtractDuration(now, completedAgo));
-        const createdAt = DateTime.formatIso(now);
+        const createdAt = completedAt ?? DateTime.formatIso(now);
         return sql`
           WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
           INSERT INTO orchestration_v2_effect_outbox (
