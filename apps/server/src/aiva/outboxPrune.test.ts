@@ -69,3 +69,38 @@ it.effect("reads old finished jobs from the front, and removes 50 at a time", ()
     ),
   ),
 );
+
+it.effect("one job from a clock that was ahead doesn't stop it, and nothing goes too early", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const now = yield* DateTime.now;
+    const insert = (id: string, made: Duration.Duration, finished: Duration.Duration) => {
+      const at = (ago: Duration.Duration) =>
+        DateTime.formatIso(
+          DateTime.makeUnsafe(DateTime.toEpochMillis(now) - Duration.toMillis(ago)),
+        );
+      return sql`INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id,
+          effect_type, payload_json, status, available_at, created_at, updated_at, completed_at)
+        VALUES (${id}, 'command', 'thread', 'terminal.cleanup', '{"type":"terminal.cleanup"}',
+          'succeeded', ${at(made)}, ${at(made)}, ${at(finished)}, ${at(finished)})`;
+    };
+    yield* insert("ahead", Duration.days(-900), Duration.days(-900));
+    yield* insert("old", Duration.days(9), Duration.days(9));
+    yield* insert("finished late", Duration.days(9), Duration.hours(1));
+    yield* insert("recent", Duration.days(1), Duration.days(1));
+    // Made while the clock was behind, so it lies after a younger one: it stays until that one is old.
+    yield* insert("behind", Duration.days(8), Duration.days(8));
+    assert.equal(yield* outbox.pruneSettled, 1);
+    const left = yield* sql<{ readonly effect_id: string }>`
+      SELECT effect_id FROM orchestration_v2_effect_outbox ORDER BY rowid`;
+    assert.deepEqual(
+      left.map((row) => row.effect_id),
+      ["ahead", "finished late", "recent", "behind"],
+    );
+  }).pipe(
+    Effect.provide(
+      EffectOutbox.layer.pipe(Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory))),
+    ),
+  ),
+);

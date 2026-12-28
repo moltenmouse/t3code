@@ -814,14 +814,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       pruneSettled: Effect.gen(function* () {
-        const cutoff = DateTime.formatIso(
-          DateTime.subtractDuration(yield* DateTime.now, SETTLED_EFFECT_RETENTION),
-        );
+        const now = yield* DateTime.now;
+        const cutoff = DateTime.formatIso(DateTime.subtractDuration(now, SETTLED_EFFECT_RETENTION));
         // aiva P67: jobs lie in the order they were made, so the old ones are in front of the first young one. By
         // their status SQLite read every job of the last 7 days to find them; the plus keeps it from that index.
+        // One from a clock that was ahead is no reason to stop.
         const [young] = yield* sql<{ readonly rowid: number }>`
           SELECT rowid FROM orchestration_v2_effect_outbox
-          WHERE created_at >= ${cutoff}
+          WHERE created_at >= ${cutoff} AND created_at <= ${DateTime.formatIso(now)}
           ORDER BY rowid
           LIMIT 1
         `;
