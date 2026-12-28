@@ -1895,6 +1895,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return sameDriver ? { ...selection, instanceId: current } : selection;
   });
 
+  /** AIV-1006: a message for a disabled agent waits held by itself: the queue isn't held for it. */
+  const aivaOnlyDisabledWait = Effect.fnUntraced(function* (
+    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+    held: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    if (!aivaReleasesQueueHolds()) return false;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    for (const run of held) {
+      const { instanceId } = yield* aivaQueuedRunSelection(projection, run);
+      if (!instanceDisabledForProject(settings, projection.thread.projectId, instanceId))
+        return false;
+    }
+    return true;
+  });
+
   /** Unsupported goal controls can become new objectives in native providers. */
   const ensureGoalCommandSupported = Effect.fn("Orchestrator.ensureGoalCommandSupported")(
     function* (
@@ -3010,6 +3025,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
+      // AIV-1006: a message for a disabled agent waits alone; the queue goes on without it.
+      if (
+        instanceDisabled &&
+        !worktreeMissing &&
+        !providerFailed &&
+        options?.queuedRunId === undefined &&
+        aivaReleasesQueueHolds()
+      ) {
+        const now = yield* DateTime.now;
+        const waiting: Array<OrchestrationV2Run> = [];
+        for (const run of projection.runs) {
+          if (run.status !== "queued" || run.queueHeld === true) continue;
+          const { instanceId } = yield* aivaQueuedRunSelection(projection, run);
+          if (instanceDisabledForProject(settings, projection.thread.projectId, instanceId))
+            waiting.push(run);
+        }
+        yield* writeSystemEvents(
+          waiting.map((run) => ({
+            type: "run.updated" as const,
+            threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, queueHeld: true },
+          })),
+        );
+        return "passed-over" as const;
+      }
       if (worktreeMissing || instanceDisabled || providerFailed) {
         // aiva P27: nothing waits behind a failed worktree setup; the next message retries it.
         if (
@@ -3838,7 +3881,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
     startNextQueuedRunOnce(...args).pipe(
       Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
+        wakeLeftUnheld === true
+          ? startNextQueuedRunOnce(args[0])
+          : wakeLeftUnheld === "passed-over"
+            ? startNextQueuedRunOnce(...args)
+            : Effect.void,
       ),
     );
 
@@ -3996,7 +4043,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (!aivaReleasesQueueHolds()) return;
     let held = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (held.length === 0) return;
-    const projection = yield* readCommandProjection(threadId);
+    // AIV-1006: one for a disabled agent can wait for days; that is seen without the session's turns.
+    const waiting = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageRoles: ["user"],
+      messageIds: held.map((run) => run.userMessageId),
+    });
+    if (yield* aivaOnlyDisabledWait(waiting, held)) return;
+    // As a queued start does: prompts and errors only of the waiting, live and latest runs.
+    const projection = yield* readCommandProjection(threadId, { keepRunIds: [] });
     if (
       projection.thread.archivedAt !== null ||
       projection.thread.deletedAt !== null ||
@@ -4017,12 +4071,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (latest?.status !== "completed")
       held = held.filter((run) => options?.only?.includes(run.id) !== false);
     const stopped = yield* aivaHeldByStop(threadId, projection.runs, held);
-    // One for another account that is out of usage stays: the released queue would stop at it.
+    // One for another account that is out of usage stays: the released queue would stop at it. So does one for a
+    // disabled agent (AIV-1006), which can't start.
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
     const released: Array<OrchestrationV2Run> = [];
     for (const run of held) {
       if (stopped.has(run.id)) continue;
       const { instanceId } = yield* aivaQueuedRunSelection(projection, run);
-      if (!usageLimitHoldsQueue(projection, instanceId, now)) released.push(run);
+      if (
+        !usageLimitHoldsQueue(projection, instanceId, now) &&
+        !instanceDisabledForProject(settings, projection.thread.projectId, instanceId)
+      )
+        released.push(run);
     }
     if (released.length === 0) return;
     yield* Effect.logInfo("Releasing a held queue nobody can resume", {
@@ -4083,6 +4143,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* aivaReleaseHolds(threadId, { unlessContinuing: true, only });
     const still = yield* projectionStore.getHeldQueuedRuns(threadId);
     if (still.length < held.length) yield* startNextQueuedRun(threadId);
+  });
+
+  /**
+   * AIV-1006: a new report starts at once on an idle session, even if a person's message is held there: as t3 starts,
+   * or before it has dealt with the end of the last turn. So that is released first, by the rules after a good turn;
+   * the queue then goes on before the report, as before any message.
+   */
+  const aivaPersonBeforeReport = Effect.fn("Orchestrator.aivaPersonBeforeReport")(function* (
+    threadId: ThreadId,
+  ) {
+    if (!aivaReportsJoin()) return;
+    // Every report comes here, and most find a turn at work or nothing held: that is all they read.
+    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+      runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+    });
+    const held = runs.filter((run) => run.queueHeld === true);
+    if (held.length === 0 || runs.some(isActiveRun)) return;
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageRoles: ["user"],
+      messageIds: held.map((run) => run.userMessageId),
+    });
+    if (
+      messages.some(
+        (message) => message.createdBy === "user" && message.scheduledTaskId === undefined,
+      )
+    )
+      yield* aivaReleaseHolds(threadId, { unlessContinuing: true, only: [] });
   });
 
   // A steer still pending after its run ended was never read: the provider marks one it read
@@ -9496,9 +9583,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
               ),
             );
-      const queueIsHeld = projection.runs.some(
+      const heldRuns = projection.runs.filter(
         (candidate) => candidate.status === "queued" && candidate.queueHeld === true,
       );
+      const queueIsHeld =
+        heldRuns.length > 0 && !(yield* aivaOnlyDisabledWait(projection, heldRuns));
       // Buffered wakes need a T3 run for output the CLI already started producing.
       // Stop still holds wakes that arrive before the active run settles.
       const wakeSkipsHold =
@@ -18812,6 +18901,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.dispatchMode.type === "queue_after_active" ||
         command.dispatchMode.type === "defer_start")
     ) {
+      if (command.delegatedCompletion !== undefined)
+        yield* mapDispatchError(command)(aivaPersonBeforeReport(command.threadId));
       yield* mapDispatchError(command)(
         requeueUnreadSteers(command.threadId).pipe(
           Effect.andThen(startNextQueuedRun(command.threadId, { latestRunEnded: true })),

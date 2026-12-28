@@ -211,7 +211,7 @@ const makeLayer = <E, R>(layerDatabase: Layer.Layer<SqlClient.SqlClient, E, R>) 
     Layer.provide(layerDatabase),
     Layer.provide(layerCheckpointStoreTest),
     Layer.provide(layerServerConfig),
-    Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+    Layer.provideMerge(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
     Layer.provide(layerTestProviderInstanceRegistry),
     Layer.provide(layerPlatformTest),
   );
@@ -234,6 +234,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
   const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+  const settings = yield* ServerSettings.ServerSettingsService;
   const threadIds: Array<ThreadId> = [];
   const parent = ThreadId.make(`thread:${name}`);
   const projectId = ProjectId.make(`project:${name}`);
@@ -840,6 +841,13 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     });
   /** Whether what `during` was given has happened. */
   const happened = Effect.sync(() => meanwhile === undefined);
+  /** A person switches an agent on or off for this project. */
+  const switchAgent = ({ instanceId }: ModelSelection, enabled: boolean) =>
+    settings.updateSettings({
+      projectSettingsOverrides: {
+        [projectId]: { providerInstances: { [instanceId]: { enabled } } },
+      },
+    });
   /** t3 starts again: turns that ran are cut off, and the queue goes on. */
   const restart = Effect.gen(function* () {
     yield* recovery.recover;
@@ -924,6 +932,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     send,
     steer,
     stopped,
+    switchAgent,
     unread,
     until,
     waitingReports,
