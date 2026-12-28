@@ -111,14 +111,17 @@ export const result = (extra: Record<string, unknown> = {}) =>
     modelUsage: {},
     ...extra,
   });
-export const background = (subtype: "task_started" | "task_notification") =>
+export const background = (
+  subtype: "task_started" | "task_notification",
+  taskType = "local_bash",
+) =>
   frame({
     type: "system",
     subtype,
     task_id: "build",
     tool_use_id: "tool-build",
     ...(subtype === "task_started"
-      ? { description: "Background build", is_backgrounded: true, task_type: "local_bash" }
+      ? { description: "Background build", is_backgrounded: true, task_type: taskType }
       : { status: "completed", output_file: "/tmp/build.output", summary: "Build completed" }),
   });
 
@@ -163,6 +166,26 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
         }),
       ),
   });
+  let duringWrite:
+    | { readonly type: OrchestrationV2DomainEvent["type"]; readonly effect: Effect.Effect<void> }
+    | undefined;
+  /** Holds up the next write of the session or its thread, which t3 stores as it passes Claude's events on. */
+  const wrapEventSink = (sink: EventSink.EventSinkV2Shape): EventSink.EventSinkV2Shape => {
+    const first = (events: ReadonlyArray<{ readonly type: string }>) =>
+      Effect.suspend(() => {
+        const held = duringWrite;
+        if (held === undefined || !events.some((event) => event.type === held.type))
+          return Effect.void;
+        duringWrite = undefined;
+        return held.effect;
+      });
+    return {
+      ...sink,
+      write: (input) => Effect.andThen(first(input.events), sink.write(input)),
+      writeIfRunCurrent: (input) =>
+        Effect.andThen(first(input.events), sink.writeIfRunCurrent(input)),
+    };
+  };
   const registry = ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
       endedTurns = yield* MissedTurnEnd.EndedTurns;
@@ -418,9 +441,15 @@ const makeWorld = Effect.fn("claudeWorld.makeWorld")(function* (restarted: boole
       duringWithdrawal: (effect: Effect.Effect<void>) => {
         duringWithdrawal = effect;
       },
+      duringWrite: (
+        type: "provider-session.updated" | "provider-thread.updated",
+        effect: Effect.Effect<void>,
+      ) => {
+        duringWrite = { type, effect };
+      },
     };
   });
-  return { world, registry, wrapProjectionStore };
+  return { world, registry, wrapProjectionStore, wrapEventSink };
 });
 
 export type World = Effect.Success<Effect.Success<ReturnType<typeof makeWorld>>["world"]>;
@@ -435,7 +464,7 @@ export const inWorld = <E, E2 = never>(
       play: (world: World) => Effect.Effect<void, E3>,
       restarted: boolean,
     ) {
-      const { world, registry, wrapProjectionStore } = yield* makeWorld(restarted);
+      const { world, registry, wrapProjectionStore, wrapEventSink } = yield* makeWorld(restarted);
       yield* Effect.flatMap(world, play).pipe(
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry({ name: "claude-world" }, registry, {
@@ -444,6 +473,7 @@ export const inWorld = <E, E2 = never>(
             runContinuationWorker: true,
             recoverOnStartup: restarted,
             wrapProjectionStore,
+            wrapEventSink,
           }),
         ),
       );

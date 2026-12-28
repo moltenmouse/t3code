@@ -265,7 +265,8 @@ export function monitorUpdateRunIds(
 
 /**
  * The same task's completed runs before `run`, latest first: where its report is when `run`
- * completed without saying anything. Ends at another task's run or at any other outcome.
+ * completed without saying anything. Ends at any other outcome.
+ * aiva P65: `runs` holds the task's own runs only; another task's can come between two of them.
  */
 export function delegatedTaskReportRuns(
   projection: {
@@ -286,15 +287,12 @@ export function delegatedTaskReportRuns(
         runRanAfter(run, candidate),
     )
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : 1));
-  const end = earlier.findIndex(
-    (candidate) =>
-      candidate.status !== "completed" || candidate.delegatedTaskId !== run.delegatedTaskId,
-  );
+  const end = earlier.findIndex((candidate) => candidate.status !== "completed");
   return end === -1 ? earlier : earlier.slice(0, end);
 }
 
 /**
- * `runs` scopes where a run that completed without saying anything finds its report, see
+ * `runs` are where a run that completed without saying anything finds its report: its task's
  * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
  */
 export function subagentResultForRun(
@@ -311,10 +309,7 @@ export function subagentResultForRun(
     subagentStopNotice(projection, run) !== undefined
   )
     return result;
-  for (const earlier of delegatedTaskReportRuns(
-    { runs: projection.runs ?? [], messages: projection.messages },
-    run,
-  )) {
+  for (const earlier of projection.runs ?? []) {
     const report = resultOfRun(projection, earlier);
     if (report.messageId !== null || report.turnItemId !== null) return report;
   }

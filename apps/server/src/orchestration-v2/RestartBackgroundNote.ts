@@ -341,6 +341,19 @@ export function delegatedTaskRuns(
 }
 
 /**
+ * aiva P65: the runs a task's report is looked for in: a follow-up's (`delegatedTaskRuns`), or the original task's. That
+ * one's are untagged: a follow-up only gets its tag once the original task has its result.
+ */
+export function delegatedTaskOwnRuns(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  followupRuns: ReadonlyArray<OrchestrationV2Run> = [],
+): ReadonlyArray<OrchestrationV2Run> {
+  return followupRuns.length > 0
+    ? followupRuns
+    : runs.filter((run) => run.delegatedTaskId === undefined);
+}
+
+/**
  * A follow-up task's runs still owe a subagent they started its result, or still await
  * background work they started, as the original task waits on both.
  */

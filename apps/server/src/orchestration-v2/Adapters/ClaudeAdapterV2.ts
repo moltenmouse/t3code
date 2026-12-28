@@ -6656,6 +6656,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           adapterOptions.environment,
         );
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const eventsOnTheWay = MissedTurnEnd.countEventsOnTheWay();
         const activeTurn = yield* Ref.make<ActiveClaudeTurnContext | null>(null);
         const taskOutputTails = new Map<
           string,
@@ -7231,7 +7232,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               };
             }
           }
-          return Queue.offer(events, event).pipe(Effect.asVoid);
+          return Effect.sync(() => {
+            if (Queue.offerUnsafe(events, event)) eventsOnTheWay.sent();
+          });
         };
 
         // `launch` describes the next turn, so an open turn (one being stopped too) never shows it.
@@ -10871,6 +10874,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             attemptId: input.context.input.attemptId,
             rootNodeId: input.context.input.rootNodeId,
             terminal: terminalEvent,
+            eventsOnTheWay: eventsOnTheWay.any,
           });
           yield* Ref.update(activeTurn, (current) =>
             current?.providerTurnId === input.context.providerTurnId ? null : current,
@@ -16001,6 +16005,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           },
           getModelContextWindow: (selection) => claudeContextWindow(selection) ?? undefined,
           events: Stream.fromEffectRepeat(Queue.take(events)),
+          onEventHandled: eventsOnTheWay.handled,
           backgroundTasksEndWithProcess: true,
           hasPendingBackgroundWork: Effect.gen(function* () {
             // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.

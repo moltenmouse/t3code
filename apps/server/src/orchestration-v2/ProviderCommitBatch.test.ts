@@ -96,6 +96,34 @@ it.effect("publishes preceding snapshots before a control", () =>
   }),
 );
 
+it.effect("says whether a thread's events still wait to be stored", () =>
+  Effect.gen(function* () {
+    const open = yield* Deferred.make<void>();
+    const recorder = yield* recordBatches(Deferred.await(open));
+    const input = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    yield* recorder
+      .consume(Stream.fromQueue(input), recorder.process, Effect.succeed(false), undefined, {
+        threadId: "behind",
+        delegated: true,
+      })
+      .pipe(Effect.forkScoped);
+    assert.isFalse(yield* recorder.waiting("behind"));
+    // More than the queue holds: the rest waits outside it.
+    yield* Queue.offerAll(
+      input,
+      Array.from({ length: 300 }, (_, index) => event(index)),
+    );
+    yield* Queue.offer(input, control);
+    yield* TestClock.adjust(0);
+    assert.isTrue(yield* recorder.waiting("behind"));
+    assert.isFalse(yield* recorder.waiting("another"));
+    yield* Deferred.succeed(open, undefined);
+    while ((yield* Queue.take(recorder.output))[0] !== control);
+    yield* TestClock.adjust(0);
+    assert.isFalse(yield* recorder.waiting("behind"));
+  }),
+);
+
 it.effect("publishes isolated snapshots without advancing the clock", () =>
   Effect.gen(function* () {
     const recorder = yield* recordBatches();

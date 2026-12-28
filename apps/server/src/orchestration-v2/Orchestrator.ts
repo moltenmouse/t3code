@@ -161,6 +161,7 @@ import {
   continuationStartRetryDelayMs,
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
+  delegatedTaskOwnRuns,
   delegatedTaskRuns,
   isRestartContinuationSource,
   latestRestartContinuation,
@@ -17419,10 +17420,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : delegatedTaskResultRun(taskRuns);
       if (latestRun === undefined) return;
       // aiva P51: a turn that others' mail started only decides the task it answered.
-      const ownRuns =
-        taskRuns.length === 0
-          ? childControls.runs.filter((run) => run.delegatedTaskId === undefined)
-          : taskRuns;
+      const ownRuns = delegatedTaskOwnRuns(childControls.runs, taskRuns);
       const ended = delegatedTaskTerminalStatus(runOutcome(latestRun)) !== null;
       const answered = ended ? yield* aivaAnsweredIn(childThreadId, ownRuns) : new Set<RunId>();
       if (answered === undefined) return;
@@ -17513,10 +17511,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       // A run queued behind the report can end the task without saying anything.
       const reportFrom = { ...childRun, status: outcome };
-      let reportRuns = delegatedTaskReportRuns(childControls, reportFrom);
-      if (!reportRunsRead(childControls, reportFrom, reportRuns)) {
+      const ownControls = { ...childControls, runs: ownRuns };
+      let reportRuns = delegatedTaskReportRuns(ownControls, reportFrom);
+      // aiva P65: a follow-up's runs are all read already, however old.
+      if (taskRuns.length === 0 && !reportRunsRead(ownControls, reportFrom, reportRuns)) {
+        const all = yield* readAllDelegatedChildControls(childThreadId);
         reportRuns = delegatedTaskReportRuns(
-          yield* readAllDelegatedChildControls(childThreadId),
+          { ...all, runs: delegatedTaskOwnRuns(all.runs) },
           reportFrom,
         );
       }
