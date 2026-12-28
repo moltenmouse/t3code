@@ -44,6 +44,7 @@ const settle = (active: RunAttemptId, error: unknown) =>
     const writes: Array<{
       readonly activeAttemptId: string;
       readonly nodes: ReadonlyArray<unknown>;
+      readonly run: unknown;
     }> = [];
     const attempts = [
       attempt(first, "initial", active === first ? "pending" : "superseded"),
@@ -59,6 +60,7 @@ const settle = (active: RunAttemptId, error: unknown) =>
           rootNodeId: NodeId.make(`node:${active}`),
           providerThreadId,
           providerInstanceId,
+          delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
         },
       ],
       attempts,
@@ -73,12 +75,17 @@ const settle = (active: RunAttemptId, error: unknown) =>
       eventSink: {
         writeIfRunCurrent: (input: {
           readonly activeAttemptId: string;
-          readonly events: ReadonlyArray<{ readonly nodeId?: unknown }>;
+          readonly events: ReadonlyArray<{
+            readonly type: string;
+            readonly nodeId?: unknown;
+            readonly payload: unknown;
+          }>;
         }) =>
           Effect.sync(() => {
             writes.push({
               activeAttemptId: input.activeAttemptId,
               nodes: input.events.map((event) => event.nodeId),
+              run: input.events.find((event) => event.type === "run.updated")?.payload,
             });
           }),
       } as unknown as EventSink.EventSinkV2Shape,
@@ -104,6 +111,8 @@ describe("P31 settles the attempt that failed", () => {
         [first],
       );
       assert.isTrue(writes[0]!.nodes.every((node) => node === NodeId.make(`node:${first}`)));
+      // A child's report may have been claimed on the run since it was read; without the field, that one stays.
+      assert.notProperty(writes[0]!.run, "delegatedCompletion");
     }),
   );
 

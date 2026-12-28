@@ -603,7 +603,9 @@ export const layer: Layer.Layer<
             >;
         readonly providerThreadUpdate?: OrchestrationV2ProviderThread;
       }) {
-        const { run, rootNode, attempt, turnItems, now, status } = input;
+        const { rootNode, attempt, turnItems, now, status } = input;
+        // Omit delegatedCompletion; a child's report may have been claimed on the run since the start read it.
+        const { delegatedCompletion: _delegatedCompletion, ...run } = input.run;
         const runId = run.id;
         const started = input.startedAt === undefined ? {} : { startedAt: input.startedAt };
         const item: OrchestrationV2TurnItem = {
