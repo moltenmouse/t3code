@@ -820,8 +820,13 @@ const makeReader = Effect.fnUntraced(function* (
 // write would wait for that sync, so a second connection checkpoints beside the writes.
 const CHECKPOINT_FRAMES = 1000;
 const CHECKPOINT_IDLE_MS = 100;
+// aiva P68: SQLite syncs the database only in a pass that ends with nothing left to copy. After the first pass there's
+// little left, so one of the next gets there between two writes; else the writer syncs all of it in one COMMIT.
+const CHECKPOINT_PASSES = 10;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-const WRITER_BACKSTOP_FRAMES = 10_000;
+// aiva P68: it was 10,000. A read that's open for some seconds holds up the checkpoints for longer than that, and the
+// first COMMIT after it then copied everything itself.
+const WRITER_BACKSTOP_FRAMES = 100_000;
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -842,8 +847,12 @@ const check = (force) => {
   const before = frames.get();
   let state = before;
   if (state.log - state.checkpointed >= workerData.frames || (force && state.log > state.checkpointed)) {
-    passive.get();
-    state = frames.get();
+    for (let pass = 0; pass < workerData.passes && state.log > state.checkpointed; pass++) {
+      const copied = state.checkpointed;
+      passive.get();
+      state = frames.get();
+      if (state.checkpointed === copied) break;
+    }
   }
   // The WAL restarts only once every frame is checkpointed, so catch up when writes pause.
   // A reader pinning the WAL stops progress; the next write retries instead of a timer loop.
@@ -890,7 +899,12 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     () =>
       new NodeWorkerThreads.Worker(checkpointWorkerSource, {
         eval: true,
-        workerData: { filename, frames: CHECKPOINT_FRAMES, idleMs: CHECKPOINT_IDLE_MS },
+        workerData: {
+          filename,
+          frames: CHECKPOINT_FRAMES,
+          passes: CHECKPOINT_PASSES,
+          idleMs: CHECKPOINT_IDLE_MS,
+        },
       }),
   );
   if (Result.isFailure(started)) {
