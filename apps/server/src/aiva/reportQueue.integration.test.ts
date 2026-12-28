@@ -71,6 +71,66 @@ const reported = (world: World, text: string) =>
 it.layer(layerReportQueue(SqlitePersistence.layerMemory), { excludeTestServices: true })(
   "a busy parent",
   (it) => {
+    // AIV-1013: the turn's end and the worker that hands the message over both see that it wasn't read.
+    it.effect.each(["end", "worker"] as const)(
+      "gives a message its running turn didn't read one turn, when the %s sees it first",
+      (first) =>
+        Effect.gen(function* () {
+          const world = yield* makeWorld(`unread-${first}`);
+          const turn = yield* world.send(world.parent, "person", "One.");
+          yield* world.play(turn, "running");
+          yield* world.open(turn);
+          yield* world.send(world.parent, "person", "Two.", { steer: turn.id });
+          yield* world.unread(turn, "Two.");
+          yield* world.play(turn, "completed", "Did one.");
+          if (first === "worker") yield* world.deliver;
+          const next = yield* world.nextStarted(turn);
+          assert.equal(yield* textOf(world, next), "Two.");
+          yield* world.play(next, "running");
+          yield* world.deliver;
+          yield* world.play(next, "completed", "Did two.");
+          yield* world.deliver;
+          const { runs } = yield* world.read(world.parent);
+          assert.deepEqual(
+            runs.map((run) => run.userMessageId),
+            [turn.userMessageId, next.userMessageId],
+          );
+        }),
+    );
+
+    it.effect.each(["unread", "read"] as const)(
+      "loses no message that didn't reach a stopped turn, though its agent has it as %s",
+      (as) =>
+        Effect.gen(function* () {
+          const world = yield* makeWorld(`stopped-${as}`);
+          const turn = yield* world.send(world.parent, "person", "One.");
+          yield* world.play(turn, "running");
+          yield* world.open(turn);
+          yield* world.send(world.parent, "person", "Two.", { steer: turn.id });
+          if (as === "unread") yield* world.unread(turn, "Two.");
+          yield* world.stopped(turn);
+          yield* world.play(turn, "completed", "Did one.");
+          yield* world.deliver;
+          const now = world.read(world.parent);
+          // One the Stop reached doesn't run, and the session says so.
+          if (as === "unread") {
+            yield* world.until(
+              "it says so",
+              now.pipe(
+                Effect.map(({ turnItems }) =>
+                  turnItems.some(
+                    (item) =>
+                      item.type === "system_notice" && item.message.includes('needed: "Two."'),
+                  ),
+                ),
+              ),
+            );
+            yield* world.deliver;
+            assert.equal((yield* now).runs.length, 1);
+          } else assert.equal(yield* textOf(world, yield* world.nextStarted(turn)), "Two.");
+        }),
+    );
+
     // AIV-1014: the start wrote the turn back as it had read it, and wiped a report noted on it since.
     it.effect("is told of a child that ended while its own turn failed to start", () =>
       Effect.gen(function* () {

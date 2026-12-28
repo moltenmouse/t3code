@@ -405,23 +405,33 @@ export const layerExecutor: Layer.Layer<
                     ) {
                       return yield* error;
                     }
+                    const messageId = effect.request.messageId;
                     const projection = yield* threads.getThreadRecords(
                       effect.threadId,
-                      ["messages", "runs"],
+                      ["messages", "runs", "turnItems"],
                       {
-                        messageIds: [effect.request.messageId],
-                        touched: { messageId: effect.request.messageId },
+                        messageIds: [messageId],
+                        touched: { messageId },
+                        turnItemTypes: ["user_message"],
+                        turnItemStatuses: ["pending", "cancelled"],
                       },
                     );
-                    const messageId = effect.request.messageId;
                     const message = projection.messages.find((item) => item.id === messageId);
                     const run = projection.runs.find((item) => item.id === message?.runId);
                     if (message === undefined || run === undefined) return yield* error;
+                    // The end of its turn saw it unread too, and gave it a turn of its own (requeueUnreadSteers).
+                    if (run.userMessageId === messageId) return;
+                    // It still may: this goes the same way then, and whichever comes second does nothing.
+                    const followsRun =
+                      error.steerDeclined === true ||
+                      projection.turnItems.some(
+                        (item) => item.type === "user_message" && item.messageId === messageId,
+                      );
                     // Notifications must be queued messages.
                     const queued =
                       message.delegatedCompletion !== undefined ||
                       message.notification !== undefined ||
-                      error.steerDeclined === true;
+                      followsRun;
                     // Reuse message ids and receipts so retries cannot duplicate messages or follow-ups.
                     yield* threads
                       .dispatch({
@@ -429,7 +439,7 @@ export const layerExecutor: Layer.Layer<
                         commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
                         threadId: effect.threadId,
                         messageId: message.id,
-                        ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
+                        ...(followsRun ? { steerFollowUpOfRunId: run.id } : {}),
                         ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
                           ? {
                               steerFollowUpAfterRunOrdinal:
