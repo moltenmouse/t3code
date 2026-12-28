@@ -652,6 +652,7 @@ it.effect.each([
         rootNodeId,
         activeAttemptId: attemptId,
         userMessageId: MessageId.make("message_queued_restart"),
+        delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
         queuePosition: 1,
         providerInstanceId: ProviderInstanceId.make("codex"),
         ...(scenario === "running-resume"
@@ -802,6 +803,8 @@ it.effect.each([
       status: terminalized ? "cancelled" : resent ? "starting" : "queued",
       startedAt: scenario === "starting-steered" ? startedAt : null,
     });
+    // A child's report may have been claimed on the run since it was read; without the field, that one stays.
+    assert.notProperty(runEvent?.payload, "delegatedCompletion");
     assert.isEmpty(command.effects);
     assert.deepEqual(
       written.map((effect) => effect.request),
