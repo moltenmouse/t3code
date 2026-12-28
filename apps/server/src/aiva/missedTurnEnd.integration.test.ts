@@ -164,6 +164,7 @@ it.effect("a turn whose end t3 never wrote is ended in full, once t3 has had its
         runId: run.id,
         attemptId: attempt.id,
         rootNodeId: run.rootNodeId!,
+        eventsOnTheWay: () => false,
         terminal: {
           type: "turn.terminal",
           driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
@@ -495,6 +496,83 @@ it.effect("28 December: a turn whose answer t3 stores minutes late isn't ended b
   ),
 );
 
+it.effect("a turn isn't ended while what it said waits behind t3's own write", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      const { task, reports } = yield* openTask(t3);
+      yield* t3.send("second");
+      const held = yield* Deferred.make<void>();
+      const holds = yield* Deferred.make<void>();
+      t3.duringWrite(
+        "provider-session.updated",
+        Effect.andThen(Deferred.succeed(holds, undefined), Deferred.await(held)),
+      );
+      // Its first request: t3 stores that Claude is connecting before it passes on what comes next.
+      yield* t3.claude(
+        frame({ type: "system", subtype: "status", status: "requesting" }),
+        t3.answers("The answer."),
+        result(),
+        state("idle"),
+      );
+      yield* Deferred.await(holds);
+      yield* TestClock.adjust("5 minutes");
+      yield* t3.settle;
+      assert.equal(yield* t3.statusOf("second"), "running");
+      assert.lengthOf(yield* reports, 0);
+
+      yield* Deferred.succeed(held, undefined);
+      yield* t3.settle;
+      assert.equal(yield* t3.statusOf("second"), "completed");
+      assert.equal((yield* task).result, "The answer.");
+      assert.lengthOf(yield* reports, 1);
+      assert.include((yield* reports)[0], "The answer.");
+    }),
+  ),
+);
+
+it.effect("a turn whose end is stored isn't ended before the work it left is stored too", () =>
+  inWorld((t3) =>
+    Effect.gen(function* () {
+      const { task, reports } = yield* openTask(t3);
+      yield* t3.send("second");
+      // Unlike a command, a workflow holds the task's report until it's done.
+      yield* t3.claude(t3.answers("Building."), background("task_started", "local_workflow"));
+      const held = yield* Deferred.make<void>();
+      const holds = yield* Deferred.make<void>();
+      t3.duringWrite(
+        "provider-thread.updated",
+        Effect.andThen(Deferred.succeed(holds, undefined), Deferred.await(held)),
+      );
+      yield* t3.claude(result(), state("idle"));
+      yield* Deferred.await(holds);
+      yield* TestClock.adjust("5 minutes");
+      yield* t3.settleLocked;
+      const { providerTurns } = yield* t3.projection;
+      assert.equal(providerTurns.at(-1)?.status, "completed");
+      assert.equal(yield* t3.statusOf("second"), "running");
+      assert.equal((yield* task).status, "running");
+      assert.lengthOf(yield* reports, 0);
+
+      yield* Deferred.succeed(held, undefined);
+      yield* t3.settle;
+      assert.equal(yield* t3.statusOf("second"), "completed");
+      assert.lengthOf(yield* reports, 0);
+
+      yield* t3.claude(
+        background("task_notification"),
+        state("running"),
+        says("It's built."),
+        result(),
+        state("idle"),
+      );
+      yield* TestClock.adjust("2 minutes");
+      yield* t3.settle;
+      assert.equal((yield* task).result, "It's built.");
+      assert.lengthOf(yield* reports, 1);
+    }),
+  ),
+);
+
 it.effect("a turn put back to starting that hits its limit keeps the error t3 stored", () =>
   inWorld((t3) =>
     Effect.gen(function* () {
@@ -585,6 +663,7 @@ it.effect("a usage limit t3 stored keeps its reset time when its turn is ended",
         runId: run.id,
         attemptId: attempt.id,
         rootNodeId: run.rootNodeId!,
+        eventsOnTheWay: () => false,
         terminal,
       });
       yield* t3.settle;

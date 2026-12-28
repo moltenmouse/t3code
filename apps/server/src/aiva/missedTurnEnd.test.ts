@@ -23,6 +23,7 @@ const turn = {
     providerThreadId: "provider-thread",
     providerTurnId: "provider-turn",
   },
+  eventsOnTheWay: () => false,
 } as unknown as MissedTurnEnd.EndedTurn;
 
 /** The net over a store whose first `failures` reads fail, and a turn that was put back to working. */
@@ -92,6 +93,28 @@ it.effect("a check that fails leaves the later ones", () =>
   }).pipe(Effect.scoped),
 );
 
+it.effect("two checks that fail far apart leave the later ones", () =>
+  Effect.gen(function* () {
+    const stored: Stored = {
+      runStatus: "running",
+      turnStatus: "running",
+      threadAt: 0,
+      errors: [],
+      waits: true,
+    };
+    const { after } = yield* unended(stored, "completed");
+    yield* after("10 minutes");
+    for (let time = 0; time < 2; time++) {
+      stored.fails = true;
+      assert.equal(yield* after("30 seconds"), 0);
+      stored.fails = false;
+      assert.equal(yield* after("10 minutes"), 0);
+    }
+    stored.waits = false;
+    assert.equal(yield* after("1 minute"), 1);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("the last check gets one more try if it fails, and no more", () =>
   Effect.gen(function* () {
     const recovers = yield* checks(5);
@@ -108,6 +131,8 @@ interface Stored {
   threadAt: number;
   errors: ReadonlyArray<string>;
   waits: boolean;
+  comes?: boolean;
+  fails?: boolean;
 }
 /** The net over a turn whose end t3 hasn't written; the test changes `stored` as it goes. */
 const unended = (stored: Stored, status: "completed" | "failed") =>
@@ -125,44 +150,44 @@ const unended = (stored: Stored, status: "completed" | "failed") =>
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getRunProviderRecords: () =>
-                Effect.sync(
-                  () =>
-                    ({
-                      runs:
-                        ended > 0
-                          ? []
-                          : [
-                              {
-                                id: turn.runId,
-                                status: stored.runStatus,
-                                activeAttemptId: turn.attemptId,
-                                startedAt: null,
-                              },
-                            ],
-                      attempts: [
-                        {
-                          id: turn.attemptId,
-                          status: "running",
-                          startedAt: DateTime.makeUnsafe(0),
-                        },
-                      ],
-                      nodes: [{ id: turn.rootNodeId, checkpointScopeId: scopeId }],
-                      providerThreads: [
-                        {
-                          id: turn.terminal.providerThreadId,
-                          updatedAt: DateTime.makeUnsafe(stored.threadAt),
-                        },
-                      ],
-                      providerTurns: [
-                        {
-                          id: turn.terminal.providerTurnId,
-                          status: stored.turnStatus,
-                          completedAt:
-                            stored.turnStatus === "running" ? null : DateTime.makeUnsafe(1),
-                        },
-                      ],
-                    }) as never,
-                ),
+                Effect.sync(() => {
+                  if (stored.fails === true) throw new Error("database is locked");
+                  return {
+                    runs:
+                      ended > 0
+                        ? []
+                        : [
+                            {
+                              id: turn.runId,
+                              status: stored.runStatus,
+                              activeAttemptId: turn.attemptId,
+                              startedAt: null,
+                            },
+                          ],
+                    attempts: [
+                      {
+                        id: turn.attemptId,
+                        status: "running",
+                        startedAt: DateTime.makeUnsafe(0),
+                      },
+                    ],
+                    nodes: [{ id: turn.rootNodeId, checkpointScopeId: scopeId }],
+                    providerThreads: [
+                      {
+                        id: turn.terminal.providerThreadId,
+                        updatedAt: DateTime.makeUnsafe(stored.threadAt),
+                      },
+                    ],
+                    providerTurns: [
+                      {
+                        id: turn.terminal.providerTurnId,
+                        status: stored.turnStatus,
+                        completedAt:
+                          stored.turnStatus === "running" ? null : DateTime.makeUnsafe(1),
+                      },
+                    ],
+                  } as never;
+                }),
               getCheckpointCaptureContext: () =>
                 Effect.succeed({ scope: { id: scopeId } } as never),
               getThreadRecords: () =>
@@ -188,6 +213,7 @@ const unended = (stored: Stored, status: "completed" | "failed") =>
     yield* Queue.offer(turns, {
       ...turn,
       terminal: { ...turn.terminal, status },
+      eventsOnTheWay: () => stored.comes === true,
     } as MissedTurnEnd.EndedTurn);
     return { after: (time: Duration.Input) => Effect.map(TestClock.adjust(time), () => ended) };
   });
@@ -210,25 +236,63 @@ it.effect.each([
   }).pipe(Effect.scoped),
 );
 
-it.effect.each([
-  ["its end is stored", "completed", { turnStatus: "completed" }],
-  ["its error is stored too", "failed", { turnStatus: "failed", errors: ["provider-turn"] }],
-  ["nothing of it waits any more", "completed", { waits: false }],
-] as const)("a turn t3 is behind with is ended once %s", ([, status, then]) =>
+it.effect.each(["completed", "failed"] as const)(
+  "a turn t3 is behind with waits though its end is stored: %s",
+  (status) =>
+    Effect.gen(function* () {
+      const stored: Stored = {
+        runStatus: "running",
+        turnStatus: "running",
+        threadAt: 0,
+        errors: [],
+        waits: true,
+      };
+      const { after } = yield* unended(stored, status);
+      assert.equal(yield* after("10 minutes"), 0);
+      // The work it left running comes after these.
+      Object.assign(stored, { turnStatus: status, errors: ["provider-turn"] });
+      assert.equal(yield* after("10 minutes"), 0);
+      stored.waits = false;
+      assert.equal(yield* after("1 minute"), 1);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("a turn t3 is behind with is ended once two looks find nothing of it", () =>
   Effect.gen(function* () {
     const stored: Stored = {
       runStatus: "running",
-      turnStatus: status === "failed" ? "failed" : "running",
+      turnStatus: "running",
       threadAt: 0,
       errors: [],
-      waits: true,
+      waits: false,
+      comes: true,
     };
-    const { after } = yield* unended(stored, status);
-    assert.equal(yield* after("20 minutes"), 0);
-    Object.assign(stored, then);
+    const { after } = yield* unended(stored, "completed");
+    assert.equal(yield* after("10 minutes"), 0);
+    // Passed on by its session, it waits for the store.
+    Object.assign(stored, { waits: true, comes: false });
+    assert.equal(yield* after("10 minutes"), 0);
+    // One look can fall between the two.
+    stored.waits = false;
+    assert.equal(yield* after("30 seconds"), 0);
     assert.equal(yield* after("30 seconds"), 1);
   }).pipe(Effect.scoped),
 );
+
+it("counts events until t3 has finished with them, or takes no more", () => {
+  const events = MissedTurnEnd.countEventsOnTheWay();
+  assert.isFalse(events.any());
+  events.sent();
+  events.sent();
+  events.handled("one");
+  assert.isTrue(events.any());
+  events.handled("one");
+  assert.isFalse(events.any());
+  events.sent();
+  events.handled("all");
+  events.sent();
+  assert.isFalse(events.any());
+});
 
 it.effect("a turn with an event that never gets through is ended after an hour", () =>
   Effect.gen(function* () {

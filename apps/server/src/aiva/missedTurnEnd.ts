@@ -32,7 +32,25 @@ export interface EndedTurn {
     ProviderAdapter.ProviderAdapterV2Event,
     { readonly type: "turn.terminal" }
   >;
+  /** P64: whether events its adapter sent haven't been passed on yet. */
+  readonly eventsOnTheWay: () => boolean;
 }
+
+/** P64: counts what an adapter sends until t3 has finished with it, or takes no more. */
+export const countEventsOnTheWay = () => {
+  let count = 0;
+  let over = false;
+  return {
+    sent: () => {
+      count++;
+    },
+    handled: (events: "one" | "all") => {
+      if (events === "all") over = true;
+      else count--;
+    },
+    any: () => !over && count > 0,
+  };
+};
 
 export interface EndedTurnsShape {
   readonly offer: (turn: EndedTurn) => Effect.Effect<void>;
@@ -88,9 +106,11 @@ const make = Effect.gen(function* () {
   const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
 
   /** Ends the turn's run if t3 still has it open. `false`: t3 hasn't written the turn's end yet. */
-  const settle = Effect.fn("aiva.missedTurnEnd.settle")(function* (turn: EndedTurn, look: Look) {
-    // Asked before the records are read: what t3 stores in between is in them.
-    const waiting = yield* eventSink.providerEventsWaiting(turn.threadId);
+  const settle = Effect.fn("aiva.missedTurnEnd.settle")(function* (
+    turn: EndedTurn,
+    look: Look,
+    waiting: boolean,
+  ) {
     const records = yield* projections.getRunProviderRecords(
       turn.threadId,
       turn.runId,
@@ -180,9 +200,8 @@ const make = Effect.gen(function* () {
     // The one thing stored after those two.
     const failureMissing = turn.terminal.status === "failed" && !failureItemPersisted;
     if (look === "leave" && failureMissing) return false;
-    // Ended now, the turn would be reported without the answer that's still to be stored.
-    const turnStored = providerTurn !== undefined && isTerminal(providerTurn.status);
-    if (look === "end" && waiting && (!turnStored || failureMissing)) return false;
+    // Ended now, the turn would be reported without what's still to be stored: its answer, or the work it left running.
+    if (look === "end" && waiting) return false;
     const ended = yield* runExecution.writeMissedEnd({
       run,
       rootNode,
@@ -214,8 +233,8 @@ const make = Effect.gen(function* () {
     });
 
   /** `true`: nothing more to check. */
-  const settled = (turn: EndedTurn, look: Look) =>
-    settle(turn, look).pipe(
+  const settled = (turn: EndedTurn, look: Look, waiting: boolean) =>
+    settle(turn, look, waiting).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("aiva.missed-turn-end.check-failed", {
           threadId: turn.threadId,
@@ -228,9 +247,16 @@ const make = Effect.gen(function* () {
   return {
     check: Effect.fn("aiva.missedTurnEnd.check")(function* (turn: EndedTurn) {
       let failed = false;
+      let waited = false;
       for (let look = 1; ; look++) {
         const early = CHECKS[look - 1];
         yield* Effect.sleep(early ?? LOOK_AGAIN);
+        // Asked before the records are read: what t3 stores in between is in them. In the order the events go, and an
+        // event may be on its way from the one to the other just then, so it takes two looks that find none.
+        const waits =
+          turn.eventsOnTheWay() || (yield* eventSink.providerEventsWaiting(turn.threadId));
+        const waiting = waits || waited;
+        waited = waits;
         const done = yield* settled(
           turn,
           look < CHECKS.length
@@ -238,9 +264,11 @@ const make = Effect.gen(function* () {
             : look < CHECKS.length + LOOKS_WHILE_WAITING
               ? "end"
               : "end anyway",
+          waiting,
         );
         if (done === true) return;
-        if (done === "failed" && look >= CHECKS.length) {
+        if (done === false) failed = false;
+        else if (look >= CHECKS.length) {
           // One more try, and no more.
           if (failed) return;
           failed = true;

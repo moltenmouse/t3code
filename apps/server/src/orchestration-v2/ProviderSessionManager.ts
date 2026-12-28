@@ -3173,10 +3173,12 @@ export const layerWithOptions = (
         let stoppedByProvider = false;
         let lastSessionStatus = entry.runtime.providerSession.status;
         const retryStalls = makeRetryStallWatch(entry);
+        const handled = (events: "one" | "all") =>
+          Effect.sync(() => entry.runtime.onEventHandled?.(events));
         return entry.runtime.events.pipe(
           // Several adapters never end their event stream, and a parked pump retains the whole session.
           Stream.interruptWhen(Deferred.await(sessionClosed)),
-          Stream.runForEach((nativeEvent) => {
+          Stream.mapEffect((nativeEvent) => {
             if (shutdownSignal.received) return Effect.void;
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
             if (nativeEvent.type === "command_output.delta") {
@@ -3319,6 +3321,8 @@ export const layerWithOptions = (
               ),
             );
           }),
+          Stream.runForEach(() => handled("one")),
+          Effect.ensuring(handled("all")),
           Effect.exit,
           Effect.flatMap((exit) =>
             Effect.gen(function* () {
