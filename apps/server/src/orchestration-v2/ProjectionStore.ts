@@ -5018,12 +5018,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           `
               : sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_context_transfers
-            WHERE (source_thread_id = ${threadId} OR target_thread_id = ${threadId})
-              AND (status IN ('pending','running','waiting')
-                OR (target_run_id IN (SELECT value FROM json_each(${cohortRunIds}))
-                  ${namedTasks === undefined ? sql`` : sql`AND NOT (type = 'subagent_result' AND status = 'consumed')`})
-                OR json_extract(payload_json, '$.contextHandoffId') IN
-                  (SELECT value FROM json_each(${cohortHandoffIds})))
+            -- aiva P71: one OR over both sides looked into every transfer the thread ever sent or received.
+            WHERE rowid IN (
+              SELECT rowid FROM orchestration_v2_projection_context_transfers
+              WHERE source_thread_id = ${threadId} AND status IN ('pending','running','waiting')
+              UNION ALL
+              SELECT rowid FROM orchestration_v2_projection_context_transfers
+              WHERE target_thread_id = ${threadId} AND status IN ('pending','running','waiting')
+              UNION ALL
+              SELECT rowid FROM orchestration_v2_projection_context_transfers
+              WHERE target_run_id IN (SELECT value FROM json_each(${cohortRunIds}))
+                ${namedTasks === undefined ? sql`` : sql`AND NOT (type = 'subagent_result' AND status = 'consumed')`}
+            )
+              -- Check the endpoints after the run lookup so it uses the target run index.
+              AND ${threadId} IN (source_thread_id, target_thread_id)
             ORDER BY rowid ASC
           `,
         ]);

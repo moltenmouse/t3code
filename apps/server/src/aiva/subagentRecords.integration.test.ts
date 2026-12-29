@@ -6,21 +6,30 @@ import * as NodePath from "node:path";
 
 import { afterEach, assert, beforeEach, it } from "@effect/vitest";
 import {
+  ContextHandoffId,
+  ContextTransferId,
   MessageId,
   NodeId,
+  type OrchestrationV2ContextTransfer,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  ProviderThreadId,
+  RunId,
   type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { layerReportQueue, makeWorld } from "./reportQueue.testkit.ts";
 
-const layer = layerReportQueue(SqlitePersistence.layerMemory);
+const database = SqlitePersistence.layerMemory;
+const layer = layerReportQueue(database).pipe(Layer.provideMerge(database));
 
 const before = process.env.T3CODE_AIVA_SETTINGS;
 let settings: string;
@@ -222,5 +231,84 @@ it.layer(layer, { excludeTestServices: true })("opening a session", (it) => {
         assert.lengthOf(upstream.tasks, 301);
         assert.equal(upstream.handedOver, 1);
       }),
+  );
+
+  it.effect("reads the transfers it sends, not every one the session ever made", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const world = yield* makeWorld("transfers");
+      const first = yield* world.seedRun(world.parent, 1, "completed");
+      const ann = yield* world.child("ann", first);
+      const { row } = yield* manyTasks(world, first, ann.threadId, 1);
+      // With a handoff in view T3 asks for its transfers too.
+      yield* row({
+        type: "handoff",
+        id: TurnItemId.make("item:handoff"),
+        ordinal: 102,
+        contextHandoffId: ContextHandoffId.make("handoff:shown"),
+        fromProviderThreadIds: [],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:to"),
+        fromProviderInstanceIds: [],
+        toProviderInstanceId: first.providerInstanceId,
+        strategy: "full_thread_summary",
+      } as Partial<OrchestrationV2TurnItem>);
+      const [like] = (yield* world.read(world.parent)).contextTransfers;
+      const now = yield* DateTime.now;
+      const transfer = (id: string, over: Partial<OrchestrationV2ContextTransfer>) => ({
+        type: "context-transfer.updated" as const,
+        threadId: world.parent,
+        occurredAt: now,
+        payload: {
+          ...like!,
+          id: ContextTransferId.make(id),
+          type: "provider_handoff" as const,
+          sourceThreadId: world.parent,
+          targetThreadId: world.parent,
+          targetRunId: null,
+          status: "pending" as const,
+          ...over,
+        },
+      });
+      const settled = { status: "consumed" as const, targetRunId: first.id };
+      yield* world.write([
+        transfer("within", {}),
+        transfer("sent", { targetThreadId: ann.threadId }),
+        transfer("received", { sourceThreadId: ann.threadId }),
+        transfer("of a turn in view", settled),
+        transfer("of an older turn", { ...settled, targetRunId: RunId.make("run:older") }),
+        transfer("another session's", {
+          ...settled,
+          sourceThreadId: ann.threadId,
+          targetThreadId: ann.threadId,
+        }),
+      ]);
+      const queries: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+      const opened = yield* world.orchestrator
+        .getThreadSnapshotWindow(world.parent, { rowLimit: 50 })
+        .pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            const compiled = statement.compile();
+            if (compiled[0].includes("orchestration_v2_projection_context_transfers"))
+              queries.push(compiled);
+            return Effect.succeed(statement);
+          }),
+        );
+      assert.deepEqual(
+        opened.projection.contextTransfers.map(({ id }) => String(id)),
+        ["within", "sent", "received", "of a turn in view"],
+      );
+      assert.lengthOf(queries, 1);
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${queries[0]![0]}`,
+        queries[0]![1],
+      );
+      // Found by the session alone, all of them would be read.
+      assert.deepEqual(
+        plan
+          .map(({ detail }) => detail)
+          .filter((detail) => /^SCAN orch|\((source|target)_thread_id=\?\)/.test(detail)),
+        [],
+      );
+    }),
   );
 });
