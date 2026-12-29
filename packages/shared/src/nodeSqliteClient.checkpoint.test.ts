@@ -77,7 +77,7 @@ it.effect("without the checkpoint worker the writer checkpoints as often as SQLi
     });
     const limit = Effect.flatMap(SqlClient.SqlClient, (sql) => sql`PRAGMA wal_autocheckpoint`);
     yield* Effect.gen(function* () {
-      assert.deepEqual(yield* limit, [{ wal_autocheckpoint: 100_000 }]);
+      assert.deepEqual(yield* limit, [{ wal_autocheckpoint: 400_000 }]);
       checkpoints.worker!.emit("message", { type: "failed", message: "database or disk is full" });
       assert.deepEqual(yield* limit, [{ wal_autocheckpoint: 1000 }]);
     }).pipe(Effect.provide(open));

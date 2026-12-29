@@ -824,9 +824,9 @@ const CHECKPOINT_IDLE_MS = 100;
 // little left, so one of the next gets there between two writes; else the writer syncs all of it in one COMMIT.
 const CHECKPOINT_PASSES = 10;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-// aiva P68: it was 10,000. A read that's open for some seconds holds up the checkpoints for longer than that, and the
-// first COMMIT after it then copied everything itself.
-const WRITER_BACKSTOP_FRAMES = 100_000;
+// aiva P68: it was 10,000. Reads hold up the checkpoints for longer than that, and the first COMMIT after them then
+// copied everything itself. With some 95 sessions at work the log gets to about 300,000 pages (1.2 GB).
+const WRITER_BACKSTOP_FRAMES = 400_000;
 /** SQLite's own default, for a writer without the worker. */
 const SQLITE_CHECKPOINT_FRAMES = 1000;
 
