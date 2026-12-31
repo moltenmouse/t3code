@@ -749,6 +749,15 @@ it("selects only live background items from non-completed settled prior runs", (
       makeItem(inheritedItemId, interruptedRunId, "running"),
       makeItem(failedItemId, failedRunId, "running"),
       makeItem(cancelledItemId, cancelledRunId, "running"),
+      // aiva P74: a delegated child ends in its own thread; no event of this provider would ever end the wait for it.
+      {
+        ...makeItem(
+          TurnItemId.make("turn-item:inherited-background-selection:delegated"),
+          interruptedRunId,
+          "running",
+        ),
+        origin: "app_owned",
+      } as OrchestrationV2TurnItem,
       makeItem(
         TurnItemId.make("turn-item:inherited-background-selection:completed-run"),
         completedRunId,

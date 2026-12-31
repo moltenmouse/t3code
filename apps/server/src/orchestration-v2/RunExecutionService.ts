@@ -150,6 +150,9 @@ export function selectInheritedBackgroundTurnItems(input: {
     turnItem.runId !== null &&
     settledPriorRunIds.has(turnItem.runId) &&
     backgroundCapableTurnItemTypes.has(turnItem.type) &&
+    // aiva P74: a delegated child ends in its own thread, never in this provider's events, so a run waiting for it here
+    // would go on for good.
+    !(turnItem.type === "subagent" && turnItem.origin === "app_owned") &&
     !isSettledTurnItemStatus(turnItem.status)
       ? [{ id: turnItem.id, runId: turnItem.runId }]
       : [],
