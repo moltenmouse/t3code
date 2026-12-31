@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - one test collects garbage itself.
+import * as NodeV8 from "node:v8";
+import * as NodeVM from "node:vm";
+
 import {
   serializeAssistantCitation,
   expandAssistantCitationsForProvider,
@@ -2690,6 +2694,54 @@ effectIt.effect(
       });
       expect(harness.projection().runs.at(-1)?.status).toBe("running");
       expect(harness.startRootRun).toHaveBeenCalledOnce();
+    }),
+);
+
+// aiva P74: a run's ingestion keeps this input until the last background work of its turn ends.
+effectIt.effect(
+  "lets go of the thread's history once a turn has started, while its run goes on",
+  () =>
+    Effect.gen(function* () {
+      NodeV8.setFlagsFromString("--expose-gc");
+      const gc = NodeVM.runInNewContext("gc") as () => void;
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        previousTurn: { runStatus: "failed", turnStatus: "running" },
+      });
+      const read = harness.getTurnStartContext.getMockImplementation()!;
+      const histories: Array<WeakRef<object>> = [];
+      harness.getTurnStartContext.mockImplementation(() =>
+        Effect.map(read(), (context) => {
+          const history = { ...context };
+          histories.push(new WeakRef(history));
+          return history;
+        }),
+      );
+      // The mock keeps what it was called with, as the run does.
+      harness.startRootRun.mockImplementation(() => Effect.void);
+
+      yield* harness.start;
+
+      // A WeakRef target survives until the current job ends, so collect after it.
+      yield* Effect.yieldNow;
+      gc();
+      expect(histories.length).toBeGreaterThan(0);
+      expect(histories.map((history) => history.deref())).toEqual(histories.map(() => undefined));
+
+      const kept = harness.startRootRun.mock.calls[0]![0];
+      expect(yield* kept.loadDroppedInlineHandoffs!()).toEqual([]);
+      expect(
+        yield* kept.recoverLostNativeSession!(
+          kept as never,
+          new ProviderAdapter.ProviderAdapterTurnStartError({
+            driver: kept.providerThread.driver,
+            threadId: kept.run.threadId,
+            providerThreadId: kept.providerThread.id,
+            runId: kept.run.id,
+            cause: "the native session is gone",
+          }),
+        ),
+      ).toBeUndefined();
     }),
 );
 

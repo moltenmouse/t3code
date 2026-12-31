@@ -394,6 +394,43 @@ export interface ProviderTurnStartServiceV2Shape {
   }) => Effect.Effect<void, ProviderTurnStartError | ProviderTurnStartRunStateMissingError>;
 }
 
+// aiva P74: a run's ingestion keeps what it was started with until the last background work of its turn ends. A callback
+// made in `start` keeps everything `start` read, the thread's whole decoded history, so these are made outside it.
+
+/** The handoffs a prompt carried inline, for a run whose prompt was dropped. */
+const makeInlineDelivery = Effect.map(Semaphore.make(1), (lock) => {
+  let delivered: ReadonlyArray<OrchestrationV2ContextHandoff> = [];
+  let dropped = false;
+  return {
+    withLock: lock.withPermits(1),
+    record: (handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>) => {
+      delivered = handoffs;
+    },
+    isDropped: () => dropped,
+    loadDropped: () =>
+      lock.withPermits(1)(
+        Effect.sync(() => {
+          dropped = true;
+          return delivered;
+        }),
+      ),
+  };
+});
+
+/** `call` until it's released; after that it's let go of and gives undefined. */
+const makeReleasable = <Args extends ReadonlyArray<unknown>, A, E, R>(
+  call: (...args: Args) => Effect.Effect<A | undefined, E, R>,
+) => {
+  let current: typeof call | undefined = call;
+  return {
+    call: (...args: Args): Effect.Effect<A | undefined, E, R> =>
+      Effect.suspend(() => (current === undefined ? Effect.undefined : current(...args))),
+    release: Effect.sync(() => {
+      current = undefined;
+    }),
+  };
+};
+
 export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2,
   ProviderTurnStartServiceV2Shape
@@ -2530,9 +2567,7 @@ export const layer: Layer.Layer<
           ],
         });
       });
-      let inlineDeliveredHandoffs: ReadonlyArray<OrchestrationV2ContextHandoff> = [];
-      let promptDroppedOnTerminal = false;
-      const inlineDeliveryLock = yield* Semaphore.make(1);
+      const inlineDelivery = yield* makeInlineDelivery;
       // A turn recovered in a fresh native session delivers to that session instead.
       let deliveryTarget = {
         providerThread: runningProviderThread,
@@ -2569,14 +2604,14 @@ export const layer: Layer.Layer<
               ? ""
               : sideChatHandoff.summaryText;
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
-          inlineDeliveredHandoffs = [
+          inlineDelivery.record([
             ...delivery.inlineHandoffs.map((handoff) =>
               retryHandoffIds.has(handoff.id)
                 ? { ...handoff, status: "superseded" as const }
                 : handoff,
             ),
             ...(sideChatContext === "" || sideChatHandoff === undefined ? [] : [sideChatHandoff]),
-          ];
+          ]);
           const context = [
             compact || turnInput.resume ? "" : aivaNote,
             delivery.context,
@@ -2639,9 +2674,9 @@ export const layer: Layer.Layer<
             ),
           );
           // Serialize acceptance writes against dropped-terminal restoration so neither overwrites the other.
-          yield* inlineDeliveryLock.withPermits(1)(
+          yield* inlineDelivery.withLock(
             Effect.gen(function* () {
-              if (promptDroppedOnTerminal) return;
+              if (inlineDelivery.isDropped()) return;
               // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
               const nativeThreadId = targetThread.nativeThreadRef?.nativeId;
               yield* Effect.forEach(
@@ -2799,7 +2834,8 @@ export const layer: Layer.Layer<
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
-      return runExecution.startRootRun({
+      const recovery = makeReleasable(recoverLostNativeSession);
+      const started = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,
@@ -2811,7 +2847,7 @@ export const layer: Layer.Layer<
         attempt: runningAttempt,
         attemptId: attempt.id,
         baseline,
-        recoverLostNativeSession,
+        recoverLostNativeSession: recovery.call,
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
           subagent.childThreadId === null ? [] : [subagent.childThreadId],
@@ -2837,13 +2873,7 @@ export const layer: Layer.Layer<
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,
         hasWorkspaceMoved: runControls.hasWorkspaceMoved,
-        loadDroppedInlineHandoffs: () =>
-          inlineDeliveryLock.withPermits(1)(
-            Effect.sync(() => {
-              promptDroppedOnTerminal = true;
-              return inlineDeliveredHandoffs;
-            }),
-          ),
+        loadDroppedInlineHandoffs: inlineDelivery.loadDropped,
         loadUnsettledWork: runControls.loadUnsettledWork,
         message: {
           messageId: message.id,
@@ -2861,6 +2891,7 @@ export const layer: Layer.Layer<
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
       });
+      return started.pipe(Effect.ensuring(recovery.release));
     });
 
     const startWithWorkspaceLease: ProviderTurnStartServiceV2Shape["start"] = Effect.fn(
