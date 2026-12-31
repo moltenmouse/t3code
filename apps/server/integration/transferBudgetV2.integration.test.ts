@@ -175,6 +175,7 @@ const layerManagement = Layer.unwrap(
           .getThreadHistoryPage(id, cursor, throughEntryId, conversationOnly, workMode)
           .pipe(Effect.orDie),
       getThreadShell: (id) => projections.getThreadShell(id).pipe(Effect.orDie),
+      getThreadShellAfterEvent: (id) => projections.getThreadShell(id).pipe(Effect.orDie),
       getShellSnapshot: (options) => projections.getShellSnapshot(options).pipe(Effect.orDie),
       listActiveShellIndex: () => projections.listActiveShellIndex().pipe(Effect.orDie),
       listActiveSubagentThreadIds: () =>
