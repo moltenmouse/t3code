@@ -2724,6 +2724,8 @@ effectIt.effect(
 
       // A WeakRef target survives until the current job ends, so collect after it.
       yield* Effect.yieldNow;
+      // Twice: one can finish a marking that had begun before, which what died since survives.
+      gc();
       gc();
       expect(histories.length).toBeGreaterThan(0);
       expect(histories.map((history) => history.deref())).toEqual(histories.map(() => undefined));
