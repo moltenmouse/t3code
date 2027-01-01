@@ -38,6 +38,11 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_native_thread_idx
     ON orchestration_v2_projection_subagents(thread_id, provider_thread_id)
     WHERE origin = 'provider_native' AND provider_thread_id IS NOT NULL`;
+    // P75: Stop, interrupt, settle and others read the provider threads of a session's tasks, and read every task's row
+    // to find them.
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_provider_idx
+    ON orchestration_v2_projection_subagents(thread_id, provider_thread_id)
+    WHERE provider_thread_id IS NOT NULL`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_unfinished_idx
     ON orchestration_v2_projection_subagents(child_thread_id)
     WHERE json_valid(payload_json) AND json_extract(payload_json, '$.result') IS NULL`;

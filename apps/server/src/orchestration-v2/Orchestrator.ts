@@ -5370,7 +5370,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (command.type === "thread.archive") {
       const records = yield* projectionStore
-        .getThreadRecords(command.threadId, ["subagents"])
+        .getThreadRecords(command.threadId, ["subagents"], { omitSettledSubagents: true })
         .pipe(mapDispatchError(command));
       if (hasRunningDelegatedTasks(records.subagents)) {
         return yield* new OrchestratorDispatchError({
@@ -7772,6 +7772,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly followsThreadSelection?: true;
     readonly forceRestart: boolean;
+    /** aiva P75: every run, when `projection` has only the recent ones. A restart can look at older ones. */
+    readonly wholeProjection?: Effect.Effect<typeof input.projection, OrchestratorProjectionError>;
   }) {
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
@@ -8076,6 +8078,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
 
+    if (input.wholeProjection !== undefined) {
+      input = { ...input, projection: yield* input.wholeProjection };
+    }
     const currentAttempt = input.projection.attempts.find(
       (candidate) => candidate.id === targetRun.activeAttemptId,
     );
@@ -14059,23 +14064,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
-    const projection = yield* loadProjectionForCommand(
-      command,
-      [
-        "runs",
-        "nodes",
-        "attempts",
-        "messages",
-        "providerThreads",
-        "providerTurns",
-        "providerSessions",
-        "turnItems",
-        "runtimeRequests",
-        "subagents",
-      ],
-      // User messages measure a restart's model switch. Steering reads root and live nodes only.
-      { turnItemTypes: ["user_message"], messageRoles: ["user"], omitSettledLeafNodes: true },
-    );
+    const loadRecords = (recentCommandRuns?: ProjectionRecordFilter["recentCommandRuns"]) =>
+      loadProjectionForCommand(
+        command,
+        [
+          "runs",
+          "nodes",
+          "attempts",
+          "messages",
+          "providerThreads",
+          "providerTurns",
+          "providerSessions",
+          "turnItems",
+          "runtimeRequests",
+          "subagents",
+        ],
+        {
+          // User messages measure a restart's model switch. Steering reads root and live nodes only.
+          turnItemTypes: ["user_message"],
+          messageRoles: ["user"],
+          omitSettledLeafNodes: true,
+          omitSettledSubagents: true,
+          ...(recentCommandRuns === undefined
+            ? {}
+            : { recentCommandRuns, omitSettledSubagentRecords: true }),
+        },
+      );
+    // aiva P75: the queue, the live runs, and the latest: nothing here looks at an older one.
+    const projection = yield* loadRecords({
+      keepRunIds: [command.queuedRunId, command.targetRunId],
+      onlyRuns: true,
+    });
     if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -14339,6 +14358,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { idleCompaction: queuedMessage.idleCompaction }),
       ...(queuedMessage.followsThreadSelection ? { followsThreadSelection: true as const } : {}),
       forceRestart: false,
+      wholeProjection: loadRecords(),
     });
   });
 
@@ -14581,11 +14601,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.runId} cannot be edited to an empty message.`,
       });
     }
-    const projection = yield* loadProjectionForCommand(command, ["runs", "messages", "turnItems"], {
-      turnItemTypes: ["user_message"],
-      messageRoles: ["user"],
-    });
-    const queuedRun = projection.runs.find((candidate) => candidate.id === command.runId);
+    const {
+      runs: [queuedRun],
+    } = yield* loadProjectionForCommand(command, ["runs"], { runIds: [command.runId] });
     if (queuedRun === undefined || queuedRun.status !== "queued") {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -14593,6 +14611,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not queued.`,
       });
     }
+    // aiva P75: the message and the items that show it; one sent again keeps the item of its earlier run.
+    const projection = yield* loadProjectionForCommand(command, ["messages", "turnItems"], {
+      messageIds: [queuedRun.userMessageId],
+      messageRoles: ["user"],
+      turnItemTypes: ["user_message"],
+      touched: { messageId: queuedRun.userMessageId },
+    });
     const queuedMessage = projection.messages.find(
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
@@ -18446,7 +18471,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Archive refuses a side chat still waiting on delegated tasks, so it stays active.
           if (command.type === "thread.archive") {
             const { subagents } = yield* projectionStore
-              .getThreadRecords(threadId, ["subagents"])
+              .getThreadRecords(threadId, ["subagents"], { omitSettledSubagents: true })
               .pipe(mapDispatchError(command));
             if (hasRunningDelegatedTasks(subagents)) continue;
           }
