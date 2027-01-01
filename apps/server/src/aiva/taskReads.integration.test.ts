@@ -99,7 +99,7 @@ it.layer(layer, { excludeTestServices: true })("the tasks of a session", (it) =>
       assert.deepEqual(wholeSession(sent.plans), []);
       assert.isTrue(
         sent.plans.some((detail) =>
-          /^SEARCH owner EXISTS .*subagents_provider_thread_idx \(provider_thread_id=\?/.test(
+          /^SEARCH owner EXISTS .*aiva_subagents_provider_idx \(thread_id=\? AND provider_thread_id=\?\)/.test(
             detail,
           ),
         ),
