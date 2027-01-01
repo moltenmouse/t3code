@@ -629,6 +629,8 @@ export interface ProjectionStoreV2Shape {
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** aiva P75: whether the thread ever delegated a task, here or to a linked environment. */
+  readonly hasDelegatedTask: (threadId: ThreadId) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
@@ -7205,6 +7207,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    // Nearly all tasks of a session are delegated ones, so this ends at the first few. The list below reads them all.
+    const hasDelegatedTask: ProjectionStoreV2Shape["hasDelegatedTask"] = (threadId) =>
+      sql`SELECT 1 FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ${threadId} AND origin = 'app_owned' AND (
+          child_thread_id IS NOT NULL
+          OR CASE WHEN json_valid(payload_json)
+            THEN json_type(payload_json, '$.remoteChild') IS NOT NULL ELSE 0 END)
+        LIMIT 1`.pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(controlReadError(threadId)),
+      );
     const listAppOwnedChildThreadIds: ProjectionStoreV2Shape["listAppOwnedChildThreadIds"] = (
       threadId,
     ) =>
@@ -10881,6 +10894,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRunCount: readOnReader(getRunCount),
       getLatestUserTurnItemId: readOnReader(getLatestUserTurnItemId),
 
+      hasDelegatedTask: readOnReader(hasDelegatedTask),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       listIdleAppOwnedChildThreadIds: readOnReader(listIdleAppOwnedChildThreadIds),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),

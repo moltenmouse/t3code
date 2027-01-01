@@ -183,6 +183,29 @@ it.layer(layer, { excludeTestServices: true })("the tasks of a session", (it) =>
     }),
   );
 
+  it.effect("tell a Stop whether any was delegated, here or to a linked environment", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const world = yield* makeWorld("delegated");
+      const first = yield* world.seedRun(world.parent, 1, "completed");
+      const delegated = projections.hasDelegatedTask(world.parent);
+      assert.isFalse(yield* delegated);
+      yield* world.child("ann", first);
+      assert.isTrue(yield* delegated);
+      const become = (origin: string, child: string | null, payload: string) =>
+        sql`UPDATE orchestration_v2_projection_subagents
+          SET origin = ${origin}, child_thread_id = ${child}, payload_json = ${payload}
+          WHERE thread_id = ${world.parent}`;
+      yield* become("provider_native", "thread:its-own", "{}");
+      assert.isFalse(yield* delegated);
+      yield* become("app_owned", null, "{}");
+      assert.isFalse(yield* delegated);
+      yield* become("app_owned", null, '{"remoteChild":{}}');
+      assert.isTrue(yield* delegated);
+    }),
+  );
+
   it.effect("lose the index of older releases at each start", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

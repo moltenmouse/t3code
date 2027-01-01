@@ -175,6 +175,7 @@ function layerProjectionStore(
       getSubagentCount: () => Effect.die("unused subagent count"),
       getRunCount: () => Effect.die("unused run count"),
       getLatestUserTurnItemId: () => Effect.die("unused latest user message"),
+      hasDelegatedTask: () => Effect.die("unused hasDelegatedTask"),
       listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),
       listIdleAppOwnedChildThreadIds: () => Effect.die("unused listIdleAppOwnedChildThreadIds"),
       hasRunForDelegatedTask: () => Effect.die("unused hasRunForDelegatedTask"),
