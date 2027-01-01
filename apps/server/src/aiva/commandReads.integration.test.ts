@@ -108,7 +108,7 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
       const world = yield* makeWorld("promote");
       const { turn, one, two, three } = yield* atWork(world);
       assert.deepEqual(yield* wholeReads(promote(world, two, turn)), []);
-      const there = {
+      const there: Effect.Success<ReturnType<typeof placeOf>> = {
         messages: [turn.id],
         items: [[turn.id, "promoted_queued_to_steer"]],
       };
@@ -144,6 +144,35 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
         [next.id, ...waiting].filter((id) => id !== messages[0]),
         [one.id, three.id],
       );
+    }),
+  );
+
+  it.effect("puts a message that came back twice where it was the first time", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("promote-twice");
+      const { turn, one, two, three } = yield* atWork(world);
+      const comesBack = Effect.fnUntraced(function* (into: OrchestrationV2Run) {
+        yield* world.unread(into, "Two.");
+        yield* world.closed(into);
+        yield* world.deliver;
+        const { runs } = yield* world.read(world.parent);
+        return runs.find(
+          (run) => run.userMessageId === two.userMessageId && run.status === "queued",
+        )!;
+      });
+      yield* promote(world, two, turn);
+      const again = yield* comesBack(turn);
+      assert.deepEqual(yield* queue(world), [one.id, again.id, three.id]);
+      yield* world.play(turn, "completed", "Did it.");
+      const next = yield* world.nextStarted(turn);
+      assert.equal(next.id, one.id);
+
+      yield* world.play(next, "running");
+      yield* world.open(next);
+      assert.deepEqual(yield* wholeReads(promote(world, again, next)), []);
+      const last = yield* comesBack(next);
+      assert.notEqual(last.id, again.id);
+      assert.deepEqual(yield* queue(world), [last.id, three.id]);
     }),
   );
 
@@ -228,6 +257,7 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
       ({ type: "provider.switch", threadId: world.parent, modelSelection: model }) as never,
     "an interruption": (world, { turn }) =>
       ({ type: "run.interrupt", threadId: world.parent, runId: turn.id }) as never,
+    "a Stop": (world) => ({ type: "thread.stop", threadId: world.parent }) as never,
   };
   it.effect.each(Object.keys(commands))("reads no whole history for %s", (name) =>
     Effect.gen(function* () {
@@ -238,6 +268,37 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
         commandId: world.commandId(),
       } as OrchestrationV2Command;
       assert.deepEqual(yield* wholeReads(world.orchestrator.dispatch(command)), []);
+    }),
+  );
+
+  it.effect("looks up no node of a task for a message, but those of the turns it reads", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("message-nodes");
+      const sql = yield* SqlClient.SqlClient;
+      yield* atWork(world);
+      const queries: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+      yield* world.send(world.parent, "person", "Four.", "queue_after_active").pipe(
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          const compiled = statement.compile();
+          if (
+            /^\s*SELECT payload_json\s+FROM orchestration_v2_projection_nodes AS node/.test(
+              compiled[0],
+            )
+          )
+            queries.push(compiled);
+          return Effect.succeed(statement);
+        }),
+      );
+      const settled = yield* Effect.forEach(
+        queries.filter(([query]) => query.includes("AS settled")),
+        ([query, params]) =>
+          Effect.map(
+            sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params),
+            (plan) => plan.map(({ detail }) => detail).filter((detail) => / settled /.test(detail)),
+          ),
+      );
+      assert.isNotEmpty(settled);
+      for (const detail of settled.flat()) assert.include(detail, "(subagent_id=?)");
     }),
   );
 

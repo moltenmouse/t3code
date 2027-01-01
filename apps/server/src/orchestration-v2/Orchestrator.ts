@@ -8055,6 +8055,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: providerThread.id,
         providerInstanceId: targetRun.providerInstanceId,
       });
+      // aiva P75: a message sent in before, and back unread, keeps the place of its first run, which isn't read here.
+      const firstSteer =
+        input.wholeProjection === undefined
+          ? undefined
+          : Option.getOrUndefined(
+              yield* effectOutbox
+                .firstSteer(input.command.threadId, input.messageId)
+                .pipe(mapDispatchError(input.command)),
+            )?.request;
       yield* Ref.update(input.effects, (existing) => [
         ...existing,
         {
@@ -8071,6 +8080,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             steerFollowUpAfterRunOrdinal: followUpAfterRunOrdinal(
               input.projection.runs,
               input.messageId,
+              firstSteer?.type === "provider-turn.steer"
+                ? firstSteer.steerFollowUpAfterRunOrdinal
+                : undefined,
             ),
           },
         } satisfies PendingOrchestrationEffectV2,
@@ -14090,7 +14102,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : { recentCommandRuns, omitSettledSubagentRecords: true }),
         },
       );
-    // aiva P75: the queue, the live runs, and the latest: nothing here looks at an older one.
+    // aiva P75: the queue, the live runs, and the latest. Only a message's place can go back to an older one; see the
+    // steer.
     const projection = yield* loadRecords({
       keepRunIds: [command.queuedRunId, command.targetRunId],
       onlyRuns: true,
