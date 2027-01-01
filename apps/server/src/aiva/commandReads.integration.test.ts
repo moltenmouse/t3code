@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { layerReportQueue, makeWorld, otherAccount } from "./reportQueue.testkit.ts";
 
@@ -82,8 +83,9 @@ const wholeReads = Effect.fnUntraced(function* <A, E, R>(
       .flatMap(({ detail }) => {
         const [, name = "", index = ""] = HISTORY.exec(String(detail)) ?? [];
         const table = ALIASES[name] ?? name.replace("orchestration_v2_projection_", "");
-        // T3's index of the failed errors holds no others.
-        return Object.values(ALIASES).includes(table) && !index.includes("failed_error")
+        // T3's indexes of the failed errors, the turns that bring a result and the entries at work hold no others.
+        return Object.values(ALIASES).includes(table) &&
+          !/failed_error|delegated_delivery|active_ordinal/.test(index)
           ? [table]
           : [];
       });
@@ -384,10 +386,7 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
         commandId: world.commandId(),
         threadId: world.parent,
       });
-      const whole = yield* wholeReads(world, stop);
-      // To know that there's no delegated one it looks through such tasks. Sessions have few of them.
-      assert.lengthOf(whole, 1);
-      assert.match(whole[0]!, /^SELECT 1 FROM orchestration_v2_projection_subagents /);
+      assert.deepEqual(yield* wholeReads(world, stop), []);
     }),
   );
 
@@ -484,6 +483,37 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
       assert.equal(after.nodes.find((node) => node.id === turn.rootNodeId)?.status, "interrupted");
       assert.equal(after.subagents.find((task) => task.id === id)?.status, "interrupted");
       assert.equal(after.subagents.find((task) => task.id === done!.id)?.status, "completed");
+    }),
+  );
+
+  it.effect("stops its sub-sessions without reading every task it ever gave them", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("stop-tasks");
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const first = yield* world.seedRun(world.parent, 1, "completed");
+      const ann = yield* world.child("ann", first);
+      yield* world.seedRun(ann.threadId, 2, "running");
+      const [task] = (yield* world.read(world.parent)).subagents;
+      yield* world.write(
+        [1, 2, 3].map((n) => ({
+          type: "subagent.updated" as const,
+          threadId: world.parent,
+          occurredAt: task!.updatedAt,
+          payload: { ...task!, id: NodeId.make(`again:${n}`) },
+        })),
+      );
+      const job = threads.stopDelegatedTasks({
+        threadId: world.parent,
+        commandId: world.commandId(),
+      });
+      assert.deepEqual(yield* wholeReads(world, job), []);
+      const { turnItems } = yield* world.read(ann.threadId);
+      assert.isTrue(turnItems.some((item) => item.type === "run_interrupt_request"));
+      const looked = yield* threads.getThreadRecords(world.parent, ["subagents"], {
+        omitSettledSubagents: true,
+        subagentPerChild: true,
+      });
+      assert.lengthOf(looked.subagents, 1);
     }),
   );
 

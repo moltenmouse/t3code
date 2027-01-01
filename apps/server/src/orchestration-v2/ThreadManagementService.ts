@@ -1871,7 +1871,11 @@ const make = Effect.gen(function* () {
   const stopDelegatedTasks: ThreadManagementServiceShape["stopDelegatedTasks"] = Effect.fn(
     "ThreadManagementService.stopDelegatedTasks",
   )(function* (input) {
-    const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+    // aiva P77: not every task the session ever had. A very big one can't be read within this job's 30 s.
+    const { subagents } = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"], {
+      omitSettledSubagents: true,
+      subagentPerChild: true,
+    });
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
