@@ -205,6 +205,11 @@ it.layer(layer, { excludeTestServices: true })("opening a long session", (it) =>
           `EXPLAIN QUERY PLAN ${query}`,
           params,
         );
+        // By status only the unfinished ones: a second such look-up would read every finished one.
+        const byStatus = plan.filter(({ detail }) =>
+          /_checkpoints USING .* \(thread_id=\? AND status=\?\)$/.test(detail),
+        );
+        whole.push(...byStatus.slice(1).map(({ detail }) => detail));
         for (const { detail } of plan)
           if (
             /^(SCAN|SEARCH) orchestration_v2_projection_(runs|run_attempts|provider_turns|checkpoints)\b/.test(
@@ -293,6 +298,45 @@ it.layer(layer, { excludeTestServices: true })("opening a long session", (it) =>
       assert.deepEqual(
         ids(projection.providerTurns),
         [ended[2]!.id, ...shown].map((id) => `provider-turn:${id}`).toSorted(),
+      );
+    }),
+  );
+
+  it.effect("has what the agent is at, though its turn here has ended", () =>
+    Effect.gen(function* () {
+      const { world, ended } = yield* longSession("still-at-work");
+      const before = yield* open(world);
+      const old = ended[2]!;
+      assert.notInclude(ids(before.nodes), String(old.rootNodeId));
+      const now = yield* DateTime.now;
+      yield* world.write([
+        {
+          type: "provider-turn.updated" as const,
+          threadId: old.threadId,
+          driver: ProviderDriverKind.make("codex"),
+          occurredAt: now,
+          payload: {
+            id: ProviderTurnId.make("at-work"),
+            providerThreadId: old.providerThreadId!,
+            nodeId: old.rootNodeId!,
+            runAttemptId: null,
+            nativeTurnRef: null,
+            ordinal: 90,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        },
+      ]);
+      const projection = yield* open(world);
+      // Its node comes with it, and so does what that node had before.
+      assert.deepEqual(
+        ids(projection.nodes),
+        [...ids(before.nodes), String(old.rootNodeId)].toSorted(),
+      );
+      assert.deepEqual(
+        ids(projection.providerTurns),
+        [...ids(before.providerTurns), "at-work", `provider-turn:${old.id}`].toSorted(),
       );
     }),
   );
