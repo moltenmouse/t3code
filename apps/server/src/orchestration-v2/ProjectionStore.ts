@@ -461,6 +461,11 @@ export interface ProjectionRecordFilter {
    */
   readonly omitSettledSubagents?: true | { readonly except: ReadonlyArray<NodeId> };
   /**
+   * aiva P77: with `omitSettledSubagents: true`, also one task for each sub-session of the thread, and each task in a
+   * linked environment: all a Stop has to look at.
+   */
+  readonly subagentPerChild?: true;
+  /**
    * Also skips the provider thread of each subagent that `omitSettledSubagents: true` skips, and
    * with `omitSettledLeafNodes` its node. A provider thread that shares a provider session with
    * the thread stays.
@@ -4673,7 +4678,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ${filter?.subagentRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentRunIds)}))`}
               ${
                 filter?.omitSettledSubagents === true
-                  ? sql`AND subagent.rowid IN (${unsettledSubagentRowids(threadId)})`
+                  ? sql`AND subagent.rowid IN (${unsettledSubagentRowids(threadId)}
+                      ${
+                        filter.subagentPerChild === true
+                          ? sql`UNION ALL
+                      SELECT rowid FROM orchestration_v2_projection_subagents
+                      WHERE thread_id = ${threadId} AND origin = 'app_owned' AND child_thread_id IS NULL
+                      UNION ALL
+                      SELECT MIN(rowid) FROM orchestration_v2_projection_subagents
+                      WHERE thread_id = ${threadId} AND origin = 'app_owned'
+                        AND child_thread_id IS NOT NULL
+                      GROUP BY child_thread_id`
+                          : sql``
+                      })`
                   : filter?.omitSettledSubagents !== undefined
                     ? // aiva P61, as upstream has it: an OR here reads every task the thread ever had.
                       sql`AND subagent.rowid IN (
