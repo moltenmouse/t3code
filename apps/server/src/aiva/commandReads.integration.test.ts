@@ -3,6 +3,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 
 import { afterAll, assert, beforeAll, it } from "@effect/vitest";
 import {
@@ -17,7 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { layerReportQueue, makeWorld } from "./reportQueue.testkit.ts";
+import { layerReportQueue, makeWorld, otherAccount } from "./reportQueue.testkit.ts";
 
 const settings = NodePath.join(
   NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "aiva-command-reads-")),
@@ -38,31 +39,84 @@ const database = SqlitePersistence.layerMemory;
 const layer = layerReportQueue(database).pipe(Layer.provideMerge(database));
 type World = Effect.Success<ReturnType<typeof makeWorld>>;
 
-/** The reads of `effect` that find a session's rows by the session alone, so read them all. */
-const wholeReads = Effect.fnUntraced(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
+const HISTORY = /^(?:SCAN|SEARCH) (\S+) USING INDEX (\S+) \(thread_id=\?\)/;
+const ALIASES: Record<string, string> = {
+  node: "nodes",
+  candidate: "nodes",
+  subagent: "subagents",
+  run: "runs",
+  attempt: "run_attempts",
+  message: "messages",
+  item: "turn_items",
+};
+/**
+ * The reads of `effect`, of any column, that go through all a session ever had: those that find the rows of its turns,
+ * tasks, messages or entries by the session alone. One that stops at the first row it wants does so too, by its plan,
+ * and is left out if 300 more turns and tasks don't make it dearer.
+ */
+const wholeReads = Effect.fnUntraced(function* <A, E, R>(
+  world: World,
+  effect: Effect.Effect<A, E, R>,
+) {
   const sql = yield* SqlClient.SqlClient;
-  const queries: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+  const path = `file:/command-reads-${world.parent}?vfs=memdb`;
+  using copy = new NodeSqlite.DatabaseSync(path);
+  yield* sql`VACUUM INTO ${path}`;
+  const queries: Array<readonly [string, ReadonlyArray<NodeSqlite.SQLInputValue>]> = [];
   yield* effect.pipe(
     Effect.provideService(Statement.CurrentTransformer, (statement) => {
-      const compiled = statement.compile();
-      if (/^\s*SELECT payload_json\b/.test(compiled[0])) queries.push(compiled);
+      const [query, params] = statement.compile();
+      if (/^\s*(SELECT|WITH)\b/.test(query))
+        queries.push([query, params as ReadonlyArray<NodeSqlite.SQLInputValue>]);
       return Effect.succeed(statement);
     }),
   );
   assert.isNotEmpty(queries);
-  const whole = yield* Effect.filter(queries, ([query, params]) =>
-    Effect.map(
-      sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params),
-      (plan) =>
-        plan.some(
-          ({ detail }) =>
-            /^(SCAN|SEARCH) (node|subagent|orchestration_v2_projection_(runs|run_attempts|nodes|subagents|messages|turn_items)) USING INDEX \S+ \(thread_id=\?\)$/.test(
-              detail,
-            ) && !detail.includes("failed_error_idx"),
-        ),
-    ),
+  const suspects = queries.flatMap(([query, params]) => {
+    const tables = copy
+      .prepare(`EXPLAIN QUERY PLAN ${query}`)
+      .all(...params)
+      .flatMap(({ detail }) => {
+        const [, name = "", index = ""] = HISTORY.exec(String(detail)) ?? [];
+        const table = ALIASES[name] ?? name.replace("orchestration_v2_projection_", "");
+        // T3's index of the failed errors holds no others.
+        return Object.values(ALIASES).includes(table) && !index.includes("failed_error")
+          ? [table]
+          : [];
+      });
+    return tables.length === 0 ? [] : [{ query, params, tables }];
+  });
+  const steps = () =>
+    suspects.map(({ query, params }) => {
+      const statement = copy.prepare(query);
+      statement.all(...params);
+      return statement.stat("vmStep");
+    });
+  const few = steps();
+  for (const [table, key] of [
+    ["runs", "run_id"],
+    ["subagents", "subagent_id"],
+  ] as const)
+    copy.exec(`
+      CREATE TEMP TABLE old AS SELECT * FROM orchestration_v2_projection_${table}
+        WHERE thread_id = '${world.parent}' AND status = 'completed' LIMIT 1;
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+      INSERT INTO orchestration_v2_projection_${table}
+      SELECT ${copy
+        .prepare(`PRAGMA table_info(orchestration_v2_projection_${table})`)
+        .all()
+        .map(({ name }) =>
+          name === key ? `'old:' || i` : name === "ordinal" ? "-i" : `old.${String(name)}`,
+        )
+        .join(", ")} FROM old, n;
+      DROP TABLE old;`);
+  const many = steps();
+  return suspects.flatMap(({ query, tables }, index) =>
+    tables.every((table) => table === "runs" || table === "subagents") &&
+    many[index]! < few[index]! + 300
+      ? []
+      : [query.replace(/\s+/g, " ").trim()],
   );
-  return whole.map(([query]) => query.replace(/\s+/g, " ").trim());
 });
 
 /** A session with ended turns, a finished task, a turn at work, and three waiting messages. */
@@ -107,7 +161,7 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
     Effect.gen(function* () {
       const world = yield* makeWorld("promote");
       const { turn, one, two, three } = yield* atWork(world);
-      assert.deepEqual(yield* wholeReads(promote(world, two, turn)), []);
+      assert.deepEqual(yield* wholeReads(world, promote(world, two, turn)), []);
       const there: Effect.Success<ReturnType<typeof placeOf>> = {
         messages: [turn.id],
         items: [[turn.id, "promoted_queued_to_steer"]],
@@ -169,7 +223,7 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
 
       yield* world.play(next, "running");
       yield* world.open(next);
-      assert.deepEqual(yield* wholeReads(promote(world, again, next)), []);
+      assert.deepEqual(yield* wholeReads(world, promote(world, again, next)), []);
       const last = yield* comesBack(next);
       assert.notEqual(last.id, again.id);
       assert.deepEqual(yield* queue(world), [last.id, three.id]);
@@ -253,8 +307,6 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
         threadId: world.parent,
         modelSelection: model,
       }) as never,
-    "another account": (world) =>
-      ({ type: "provider.switch", threadId: world.parent, modelSelection: model }) as never,
     "an interruption": (world, { turn }) =>
       ({ type: "run.interrupt", threadId: world.parent, runId: turn.id }) as never,
     "a Stop": (world) => ({ type: "thread.stop", threadId: world.parent }) as never,
@@ -267,7 +319,72 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
         ...commands[name]!(world, runs),
         commandId: world.commandId(),
       } as OrchestrationV2Command;
-      assert.deepEqual(yield* wholeReads(world.orchestrator.dispatch(command)), []);
+      assert.deepEqual(yield* wholeReads(world, world.orchestrator.dispatch(command)), []);
+    }),
+  );
+
+  it.effect("changes to another account without reading its history, and not while it works", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("account");
+      const change = world.orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: world.commandId(),
+        threadId: world.parent,
+        modelSelection: otherAccount,
+      });
+      const { turn, one, two, three } = yield* atWork(world);
+      let refused: unknown;
+      assert.deepEqual(
+        yield* wholeReads(
+          world,
+          Effect.flip(change).pipe(Effect.tap((error) => Effect.sync(() => (refused = error)))),
+        ),
+        [],
+      );
+      assert.include(String(refused), "has an active turn");
+
+      for (const run of [one, two, three]) yield* world.cancel(run);
+      yield* world.closed(turn);
+      yield* world.play(turn, "completed", "Did it.");
+      const changed = world.orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: world.commandId(),
+        threadId: world.parent,
+        modelSelection: otherAccount,
+      });
+      assert.deepEqual(yield* wholeReads(world, changed), []);
+      const { thread } = yield* world.read(world.parent);
+      assert.equal(thread.providerInstanceId, otherAccount.instanceId);
+    }),
+  );
+
+  it.effect("stops without reading its history when it never delegated a task", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("stop-alone");
+      const first = yield* world.seedRun(world.parent, 1, "completed");
+      // A task its agent started by itself.
+      yield* world.child("ann", first);
+      const [task] = (yield* world.read(world.parent)).subagents;
+      yield* world.write([
+        {
+          type: "subagent.updated" as const,
+          threadId: world.parent,
+          occurredAt: task!.updatedAt,
+          payload: { ...task!, origin: "provider_native" as const, childThreadId: null },
+        },
+      ]);
+      const turn = yield* world.send(world.parent, "person", "Go on.");
+      yield* world.play(turn, "running");
+      yield* world.open(turn);
+      const stop = world.orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: world.commandId(),
+        threadId: world.parent,
+      });
+      const whole = yield* wholeReads(world, stop);
+      // To know that there's no delegated one it looks through such tasks. Sessions have few of them.
+      assert.lengthOf(whole, 1);
+      assert.match(whole[0]!, /^SELECT 1 FROM orchestration_v2_projection_subagents /);
     }),
   );
 

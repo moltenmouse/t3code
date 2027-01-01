@@ -5674,10 +5674,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               })
               .pipe(mapDispatchError(command));
             if (plan.instanceChanged || plan.releaseProviderSessionIds.length > 0) {
-              const projection = yield* loadProjectionForCommand(command, ["runs"], {
-                turnItemTypes: [],
+              // aiva P75: only the turns at work, not every turn the session had.
+              const { runs } = yield* loadProjectionForCommand(command, ["runs"], {
+                runStatuses: ["preparing", "starting", "running", "waiting"],
               });
-              if (projection.runs.some(isActiveRun)) {
+              if (runs.length > 0) {
                 return yield* new OrchestratorProviderSelectionBusyError({
                   commandId: command.commandId,
                   threadId: command.threadId,
@@ -5724,9 +5725,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "thread.metadata.update" &&
         command.expectedWorktreePath === undefined &&
         command.continuation === undefined &&
-        (yield* loadProjectionForCommand(command, ["runs"], { turnItemTypes: [] })).runs.some(
-          (run) => run.status === "starting" || run.status === "running",
-        )
+        (yield* loadProjectionForCommand(command, ["runs"], {
+          runStatuses: ["starting", "running"],
+        })).runs.length > 0
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -16877,9 +16878,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.stopDelegatedTasks !== false &&
       (projection.subagents.some(isDelegated) ||
         (yield* projectionStore
-          .listAppOwnedChildThreadIds(command.threadId)
-          .pipe(mapDispatchError(command))).length > 0 ||
-        (yield* loadProjectionForCommand(command, ["subagents"])).subagents.some(isDelegated));
+          .hasDelegatedTask(command.threadId)
+          .pipe(mapDispatchError(command))));
     const stopDelegatedTasks = !hasDelegated
       ? Effect.void
       : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
