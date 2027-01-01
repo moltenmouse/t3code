@@ -5,7 +5,10 @@
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 
-/** Safe to run on every start; a failure leaves reads correct, only slower. */
+/**
+ * Safe to run on every start; a failure leaves reads correct, only slower. So no read may name one of these with
+ * INDEXED BY: SQLite refuses a statement whose index is missing.
+ */
 export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
   function* (sql: SqlClient.SqlClient) {
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_run_attempts_thread_status_idx
@@ -49,6 +52,16 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_unfinished_idx
     ON orchestration_v2_projection_subagents(child_thread_id)
     WHERE json_valid(payload_json) AND json_extract(payload_json, '$.result') IS NULL`;
+    // P76: what opening a session looks up. Upstream's are by node alone; with the thread in front, a start that
+    // couldn't make them leaves SQLite this thread's rows to read, not every thread's.
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_provider_turns_thread_node_idx
+    ON orchestration_v2_projection_provider_turns(thread_id, node_id)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS aiva_checkpoints_thread_node_idx
+    ON orchestration_v2_projection_checkpoints(thread_id, node_id)`;
+    // As upstream's migration 169 has it, which then finds it there.
+    yield* sql`CREATE INDEX IF NOT EXISTS orchestration_v2_projection_checkpoints_latest_ready_idx
+    ON orchestration_v2_projection_checkpoints(thread_id, app_run_ordinal)
+    WHERE status = 'ready' AND app_run_ordinal IS NOT NULL`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_events_sequence_time_idx
     ON orchestration_events(sequence, occurred_at)`;
   },
