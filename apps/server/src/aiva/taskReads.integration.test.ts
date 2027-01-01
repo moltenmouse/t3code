@@ -99,7 +99,7 @@ it.layer(layer, { excludeTestServices: true })("the tasks of a session", (it) =>
       assert.deepEqual(wholeSession(sent.plans), []);
       assert.isTrue(
         sent.plans.some((detail) =>
-          /^SEARCH owner EXISTS .*subagents_provider_thread_idx \(provider_thread_id=\?/.test(
+          /^SEARCH owner EXISTS .*aiva_subagents_provider_idx \(thread_id=\? AND provider_thread_id=\?\)/.test(
             detail,
           ),
         ),
@@ -180,6 +180,29 @@ it.layer(layer, { excludeTestServices: true })("the tasks of a session", (it) =>
       assert.deepEqual(yield* kept(["settled:1"]), ["open", "settled:1"]);
       assert.deepEqual(yield* kept(["open"]), ["open"]);
       assert.deepEqual(yield* kept([foreign.id, "missing"]), ["open"]);
+    }),
+  );
+
+  it.effect("tell a Stop whether any was delegated, here or to a linked environment", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const world = yield* makeWorld("delegated");
+      const first = yield* world.seedRun(world.parent, 1, "completed");
+      const delegated = projections.hasDelegatedTask(world.parent);
+      assert.isFalse(yield* delegated);
+      yield* world.child("ann", first);
+      assert.isTrue(yield* delegated);
+      const become = (origin: string, child: string | null, payload: string) =>
+        sql`UPDATE orchestration_v2_projection_subagents
+          SET origin = ${origin}, child_thread_id = ${child}, payload_json = ${payload}
+          WHERE thread_id = ${world.parent}`;
+      yield* become("provider_native", "thread:its-own", "{}");
+      assert.isFalse(yield* delegated);
+      yield* become("app_owned", null, "{}");
+      assert.isFalse(yield* delegated);
+      yield* become("app_owned", null, '{"remoteChild":{}}');
+      assert.isTrue(yield* delegated);
     }),
   );
 

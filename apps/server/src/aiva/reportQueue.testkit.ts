@@ -788,9 +788,8 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
     const { threadId } = run;
     const now = yield* DateTime.now;
     const providerSessionId = ProviderSessionId.make(`provider-session:${threadId}`);
-    const providerThread = (yield* read(threadId)).providerThreads.find(
-      (row) => row.id === run.providerThreadId,
-    )!;
+    const { providerThreads, providerTurns } = yield* read(threadId);
+    const providerThread = providerThreads.find((row) => row.id === run.providerThreadId)!;
     yield* sessions.open({
       threadId,
       providerSessionId,
@@ -813,7 +812,7 @@ export const makeWorld = Effect.fn("reportQueue.makeWorld")(function* (name: str
           nodeId: run.rootNodeId!,
           runAttemptId: run.activeAttemptId,
           nativeTurnRef: null,
-          ordinal: 1,
+          ordinal: providerTurns.length + 1,
           status: "running" as const,
           startedAt: now,
           completedAt: null,
