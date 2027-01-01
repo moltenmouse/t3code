@@ -4329,8 +4329,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 AND NOT ${todoListOfSettledRun(sql`live`)}
               UNION
               -- aiva P76: one OR over these, here and below, read every row the thread ever had.
+              -- No hint names an index of ours: without it SQLite would refuse the read, not only take longer.
               SELECT root_node_id FROM orchestration_v2_projection_run_attempts
-                INDEXED BY aiva_run_attempts_thread_status_idx
               WHERE thread_id = ${threadId} AND status IN ('pending','starting','running','waiting')
               UNION
               SELECT root_node_id FROM orchestration_v2_projection_run_attempts
@@ -4355,7 +4355,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT parent_node_id FROM orchestration_v2_projection_subagents
               WHERE thread_id = ${threadId} AND status IN ('pending','starting','running','waiting')
               UNION
-              SELECT node_id FROM orchestration_v2_projection_provider_turns
+              -- Without the + SQLite goes through every turn in the order of its node, to save a sort.
+              SELECT +node_id FROM orchestration_v2_projection_provider_turns
               WHERE thread_id = ${threadId} AND status IN ('starting','running','waiting')
               UNION
               SELECT parent.parent_node_id FROM orchestration_v2_projection_nodes AS parent
@@ -4576,7 +4577,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json FROM orchestration_v2_projection_run_attempts
             WHERE rowid IN (
               SELECT rowid FROM orchestration_v2_projection_run_attempts
-                INDEXED BY aiva_run_attempts_thread_status_idx
               WHERE thread_id = ${threadId} AND status IN ('pending','starting','running','waiting')
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_run_attempts
@@ -4863,15 +4863,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json FROM orchestration_v2_projection_provider_turns
             WHERE rowid IN (
               SELECT rowid FROM orchestration_v2_projection_provider_turns
-                INDEXED BY aiva_provider_turns_thread_status_idx
               WHERE thread_id = ${threadId} AND status IN ('starting','running','waiting')
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_provider_turns
               WHERE provider_turn_id IN (SELECT value FROM json_each(${cohortProviderTurnIds}))
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_provider_turns
-                INDEXED BY orchestration_v2_projection_provider_turns_node_idx
-              WHERE node_id IN (SELECT value FROM json_each(${cohortNodeIds}))
+              WHERE thread_id = ${threadId}
+                AND node_id IN (SELECT value FROM json_each(${cohortNodeIds}))
             )
               AND +thread_id = ${threadId}
             ORDER BY provider_thread_id ASC, ordinal ASC
@@ -4996,18 +4995,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             SELECT payload_json FROM orchestration_v2_projection_checkpoints
             WHERE rowid IN (
               SELECT rowid FROM orchestration_v2_projection_checkpoints
-                INDEXED BY aiva_checkpoints_thread_status_idx
               WHERE thread_id = ${threadId} AND status IN ('pending','capturing')
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_checkpoints
-                INDEXED BY aiva_checkpoints_thread_run_idx
               WHERE thread_id = ${threadId}
-                AND run_id IS NULL AND ordinal_within_scope = 0 AND status = 'ready'
+                -- The + keeps SQLite from going through every finished one.
+                AND run_id IS NULL AND ordinal_within_scope = 0 AND +status = 'ready'
               UNION ALL
               -- The diff of the last finished turn stays in reach while a long run is at work.
               SELECT rowid FROM (
                 SELECT rowid FROM orchestration_v2_projection_checkpoints
-                  INDEXED BY orchestration_v2_projection_checkpoints_latest_ready_idx
                 WHERE thread_id = ${threadId} AND status = 'ready'
                   AND app_run_ordinal IS NOT NULL
                 ORDER BY app_run_ordinal DESC LIMIT 1
@@ -5017,13 +5014,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               WHERE checkpoint_id IN (SELECT value FROM json_each(${cohortCheckpointIds}))
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_checkpoints
-                INDEXED BY aiva_checkpoints_thread_run_idx
               WHERE thread_id = ${threadId}
                 AND run_id IN (SELECT value FROM json_each(${cohortRunIds}))
               UNION ALL
               SELECT rowid FROM orchestration_v2_projection_checkpoints
-                INDEXED BY orchestration_v2_projection_checkpoints_node_idx
-              WHERE node_id IN (SELECT value FROM json_each(${cohortNodeIds}))
+              WHERE thread_id = ${threadId}
+                AND node_id IN (SELECT value FROM json_each(${cohortNodeIds}))
             )
               AND +thread_id = ${threadId}
             ORDER BY scope_id ASC, ordinal_within_scope ASC
