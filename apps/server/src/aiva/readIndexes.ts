@@ -46,6 +46,15 @@ export const ensureReadIndexes = Effect.fn("aiva.ensureReadIndexes")(
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_subagents_unfinished_idx
     ON orchestration_v2_projection_subagents(child_thread_id)
     WHERE json_valid(payload_json) AND json_extract(payload_json, '$.result') IS NULL`;
+    // P76: what opening a session looks up. Named and defined as upstream's migration 169 has them, which then finds
+    // them there.
+    yield* sql`CREATE INDEX IF NOT EXISTS orchestration_v2_projection_provider_turns_node_idx
+    ON orchestration_v2_projection_provider_turns(node_id)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS orchestration_v2_projection_checkpoints_node_idx
+    ON orchestration_v2_projection_checkpoints(node_id)`;
+    yield* sql`CREATE INDEX IF NOT EXISTS orchestration_v2_projection_checkpoints_latest_ready_idx
+    ON orchestration_v2_projection_checkpoints(thread_id, app_run_ordinal)
+    WHERE status = 'ready' AND app_run_ordinal IS NOT NULL`;
     yield* sql`CREATE INDEX IF NOT EXISTS aiva_events_sequence_time_idx
     ON orchestration_events(sequence, occurred_at)`;
   },
