@@ -15951,6 +15951,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             "reasoning",
           ],
           turnItemStatuses: ["pending", "running", "waiting"],
+          // aiva P75: what ends here is still open, or of the stopped turn, which is at work till then.
+          omitSettledSubagents: true,
         },
       );
       if (command.subagent !== undefined) {
