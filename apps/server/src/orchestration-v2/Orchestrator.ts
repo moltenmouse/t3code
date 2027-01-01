@@ -15951,6 +15951,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             "reasoning",
           ],
           turnItemStatuses: ["pending", "running", "waiting"],
+          // aiva P75: what ends here is still open, or of the stopped turn, which is at work till then.
+          omitSettledSubagents: true,
         },
       );
       if (command.subagent !== undefined) {
@@ -16759,7 +16761,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           continue;
         // Stop can cancel an idle orphan without guessing which completed run owned its result.
         const now = yield* DateTime.now;
-        nodes ??= (yield* projectionStore.getThreadRecords(command.threadId, ["nodes"])).nodes;
+        // aiva P75: the nodes of the tasks looked at here, not every node of the session.
+        nodes ??= (yield* projectionStore.getThreadRecords(command.threadId, ["nodes"], {
+          nodeIds: projection.subagents.map(({ id }) => id),
+        })).nodes;
         yield* writeAppOwnedTask({
           command,
           events,

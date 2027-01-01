@@ -4602,7 +4602,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   // node's run is always a run of its own thread, and an active run is recent.
                   sql`node.rowid IN (
                     SELECT rowid FROM orchestration_v2_projection_nodes AS candidate
-                      ${recentRunIndex("nodes_thread_run_idx")}
+                      ${
+                        // aiva P75: for one run too, or SQLite takes the index of the kept nodes of every run.
+                        filter.nodeRunId === undefined
+                          ? recentRunIndex("nodes_thread_run_idx")
+                          : sql`INDEXED BY orchestration_v2_projection_nodes_thread_run_idx`
+                      }
                     WHERE thread_id = ${threadId}
                       ${filter.nodeRunId === undefined ? sql`` : sql`AND run_id = ${filter.nodeRunId}`}
                       AND (kind IN ('tool_call', 'assistant_message', 'reasoning')

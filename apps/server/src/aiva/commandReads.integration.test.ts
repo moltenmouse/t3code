@@ -7,6 +7,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import { afterAll, assert, beforeAll, it } from "@effect/vitest";
 import {
+  NodeId,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
   ProviderInstanceId,
@@ -39,7 +40,9 @@ const database = SqlitePersistence.layerMemory;
 const layer = layerReportQueue(database).pipe(Layer.provideMerge(database));
 type World = Effect.Success<ReturnType<typeof makeWorld>>;
 
-const HISTORY = /^(?:SCAN|SEARCH) (\S+) USING INDEX (\S+) \(thread_id=\?\)/;
+// By the session alone, or by the one index that has the kept nodes of all its turns.
+const HISTORY =
+  /^(?:SCAN|SEARCH) (\S+) USING INDEX (?:(\S+) \(thread_id=\?\)|(\S+settled_leaf_idx) \(thread_id=\? AND <expr>=\?\))/;
 const ALIASES: Record<string, string> = {
   node: "nodes",
   candidate: "nodes",
@@ -385,6 +388,102 @@ it.layer(layer, { excludeTestServices: true })("a session at work", (it) => {
       // To know that there's no delegated one it looks through such tasks. Sessions have few of them.
       assert.lengthOf(whole, 1);
       assert.match(whole[0]!, /^SELECT 1 FROM orchestration_v2_projection_subagents /);
+    }),
+  );
+
+  it.effect("ends a task whose sub-session is idle at a Stop, and reads only that one's node", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("stop-orphan");
+      yield* atWork(world);
+      const { nodes, subagents } = yield* world.read(world.parent);
+      const [done] = subagents;
+      const open = { status: "running" as const, completedAt: null };
+      const ids = [NodeId.make("task:orphan:1"), NodeId.make("task:orphan:2")];
+      // Follow-ups to a sub-session that has nothing to do: no turn of it is theirs.
+      for (const id of ids)
+        yield* world.write([
+          {
+            type: "subagent.updated" as const,
+            threadId: world.parent,
+            occurredAt: done!.updatedAt,
+            payload: { ...done!, ...open, id, result: null },
+          },
+          {
+            type: "node.updated" as const,
+            threadId: world.parent,
+            nodeId: id,
+            occurredAt: done!.updatedAt,
+            payload: { ...nodes[0]!, ...open, id, kind: "subagent" as const, runId: null },
+          },
+        ]);
+      const stop = world.orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: world.commandId(),
+        threadId: world.parent,
+      });
+      assert.deepEqual(yield* wholeReads(world, stop), []);
+      const after = yield* world.read(world.parent);
+      for (const rows of [after.subagents, after.nodes])
+        assert.deepEqual(
+          rows.filter(({ id }) => ids.includes(id)).map(({ status }) => status),
+          ["cancelled", "cancelled"],
+        );
+    }),
+  );
+
+  it.effect("settles what a Stop left open without reading its history", () =>
+    Effect.gen(function* () {
+      const world = yield* makeWorld("settle");
+      const { turn } = yield* atWork(world);
+      const { attempts, providerTurns, subagents } = yield* world.read(world.parent);
+      const attempt = attempts.find(({ id }) => id === turn.activeAttemptId)!;
+      const [done] = subagents;
+      const id = NodeId.make("task:its-own");
+      // One the agent started by itself in this turn.
+      yield* world.write([
+        {
+          type: "run-attempt.updated" as const,
+          threadId: world.parent,
+          runId: turn.id,
+          occurredAt: done!.updatedAt,
+          payload: { ...attempt, status: "running" as const, startedAt: done!.updatedAt },
+        },
+        {
+          type: "subagent.updated" as const,
+          threadId: world.parent,
+          runId: turn.id,
+          occurredAt: done!.updatedAt,
+          payload: {
+            ...done!,
+            id,
+            runId: turn.id,
+            parentNodeId: turn.rootNodeId!,
+            origin: "provider_native" as const,
+            childThreadId: null,
+            status: "running" as const,
+            result: null,
+            completedAt: null,
+          },
+        },
+      ]);
+      yield* world.orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: world.commandId(),
+        threadId: world.parent,
+      });
+      const settle = world.orchestrator.dispatch({
+        type: "thread.background-work.settle",
+        commandId: world.commandId(),
+        threadId: world.parent,
+        providerThreadId: turn.providerThreadId!,
+        providerTurnId: providerTurns.find(({ status }) => status === "running")!.id,
+      });
+      assert.deepEqual(yield* wholeReads(world, settle), []);
+      const after = yield* world.read(world.parent);
+      assert.equal(after.runs.find((run) => run.id === turn.id)?.status, "interrupted");
+      assert.equal(after.nodes.find((node) => node.id === turn.rootNodeId)?.status, "interrupted");
+      assert.equal(after.subagents.find((task) => task.id === id)?.status, "interrupted");
+      assert.equal(after.subagents.find((task) => task.id === done!.id)?.status, "completed");
     }),
   );
 
